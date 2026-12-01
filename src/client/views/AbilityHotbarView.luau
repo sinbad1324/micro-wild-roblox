@@ -14,7 +14,7 @@ local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 
 local AbilityCatalog = require(ReplicatedStorage.shared.AbilityCatalog)
-local InsectData = require(ReplicatedStorage.shared.InsectData)
+local InsectForms = require(ReplicatedStorage.shared.InsectForms)
 local InsectBodyPlans = require(ReplicatedStorage.shared.InsectBodyPlans)
 local NestPieces = require(ReplicatedStorage.shared.NestPieces)
 local EvolutionTraits = require(ReplicatedStorage.shared.EvolutionTraits)
@@ -43,7 +43,7 @@ local KEY_TO_SLOT: { [Enum.KeyCode]: string } = {
 local DIGGERS: { [string]: boolean } = {
 	FourmiRousse = true, TermiteSoldat = true, ScorpionEmpereur = true, Cigale = true,
 	ScarabeeHercule = true, ScarabeeBombardier = true, LucaneCerfVolant = true,
-	VeuveNoire = true, AraigneeSauteuse = true, Ephemere = true,
+	VeuveNoire = true, AraigneeSauteuse = true, Ephemere = true, Bousier = true,
 }
 
 local ACTIVE_PASSIVES: { [string]: boolean } = {
@@ -67,6 +67,9 @@ local COOLDOWN_EMPTY = UDim2.fromScale(1, 0)
 local PRESS_INFO = TweenInfo.new(0.24, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
 local DOCK_SHOWN = UDim2.new(0.5, 0, 1, -12)
 local DOCK_HIDDEN = UDim2.new(0.5, 0, 1, DOCK_HEIGHT + 40)
+-- Carte de transformation homme-insecte (touche Y), à gauche de la barre.
+local TRANSFORM_CARD_WIDTH = 96
+local HYBRID_ACCENT = Color3.fromRGB(255, 120, 60)
 
 local mounted = false
 
@@ -230,6 +233,101 @@ function AbilityHotbarView.Mount(abilityCooldownSignal: BindableEvent?)
 		}
 	end
 
+	-- ---------- Liseré de la forme homme-insecte autour de la barre ----------
+	local hybridGlow = Instance.new("Frame")
+	hybridGlow.Name = "HybridGlow"
+	hybridGlow.AnchorPoint = Vector2.new(0.5, 1)
+	hybridGlow.Position = UDim2.new(0.5, 0, 1, 4)
+	hybridGlow.Size = UDim2.new(1, 10, 0, CARD_HEIGHT + 8)
+	hybridGlow.BackgroundColor3 = HYBRID_ACCENT
+	hybridGlow.BackgroundTransparency = 1
+	hybridGlow.BorderSizePixel = 0
+	hybridGlow.Visible = false
+	hybridGlow.Parent = dock
+	UiTheme.Corner(hybridGlow, 13)
+	local hybridGlowStroke = UiTheme.Stroke(hybridGlow, HYBRID_ACCENT, 2.5, 0.1)
+
+	-- ---------- Carte de transformation (Y) : verrouillée / prête / active / recharge ----------
+	local transformCard = Instance.new("Frame")
+	transformCard.Name = "TransformCard"
+	transformCard.AnchorPoint = Vector2.new(1, 1)
+	transformCard.Position = UDim2.new(0, -(CARD_GAP + 6), 1, 0)
+	transformCard.Size = UDim2.fromOffset(TRANSFORM_CARD_WIDTH, CARD_HEIGHT)
+	transformCard.BackgroundColor3 = Color3.new(1, 1, 1)
+	transformCard.BackgroundTransparency = 0.08
+	transformCard.BorderSizePixel = 0
+	transformCard.ClipsDescendants = true
+	transformCard.Visible = false
+	transformCard.Parent = dock
+	UiTheme.Corner(transformCard, 10)
+	UiTheme.Gradient(transformCard, Colors.CardTop, Colors.PanelDeep, 95)
+	local transformStroke = UiTheme.Stroke(transformCard, HYBRID_ACCENT, 1.5, 0.55)
+
+	-- Voile de recharge (comme les autres cartes) : descend de TransformCooldownUntil.
+	local transformVeil = Instance.new("Frame")
+	transformVeil.Name = "Cooldown"
+	transformVeil.AnchorPoint = Vector2.new(0, 1)
+	transformVeil.Position = UDim2.fromScale(0, 1)
+	transformVeil.Size = COOLDOWN_EMPTY
+	transformVeil.BackgroundColor3 = Color3.fromRGB(6, 12, 8)
+	transformVeil.BackgroundTransparency = 0.35
+	transformVeil.BorderSizePixel = 0
+	transformVeil.Parent = transformCard
+	UiTheme.Corner(transformVeil, 10)
+
+	-- Jauge de durée (forme active) : se vide jusqu'à TransformEndsAt.
+	local transformTrack = Instance.new("Frame")
+	transformTrack.Name = "Duration"
+	transformTrack.AnchorPoint = Vector2.new(0.5, 1)
+	transformTrack.Position = UDim2.new(0.5, 0, 1, -5)
+	transformTrack.Size = UDim2.new(1, -14, 0, 5)
+	transformTrack.BackgroundColor3 = Colors.Track
+	transformTrack.BorderSizePixel = 0
+	transformTrack.Visible = false
+	transformTrack.ZIndex = 2
+	transformTrack.Parent = transformCard
+	UiTheme.Corner(transformTrack, 3)
+	local transformFill = Instance.new("Frame")
+	transformFill.Name = "Fill"
+	transformFill.Size = UDim2.fromScale(1, 1)
+	transformFill.BackgroundColor3 = HYBRID_ACCENT
+	transformFill.BorderSizePixel = 0
+	transformFill.ZIndex = 2
+	transformFill.Parent = transformTrack
+	UiTheme.Corner(transformFill, 3)
+
+	local transformKey = UiTheme.Label(transformCard, Enum.Font.GothamBlack, 12, Colors.AccentDark)
+	transformKey.Name = "Key"
+	transformKey.Position = UDim2.fromOffset(7, 6)
+	transformKey.Size = UDim2.fromOffset(22, 18)
+	transformKey.BackgroundTransparency = 0
+	transformKey.BackgroundColor3 = HYBRID_ACCENT
+	transformKey.TextXAlignment = Enum.TextXAlignment.Center
+	transformKey.Text = "Y"
+	transformKey.ZIndex = 2
+	UiTheme.Corner(transformKey, 5)
+
+	local transformTimer = UiTheme.Label(transformCard, Enum.Font.GothamBlack, 13, Colors.Warning)
+	transformTimer.Name = "Timer"
+	transformTimer.Size = UDim2.new(1, -14, 0, 18)
+	transformTimer.Position = UDim2.fromOffset(7, 6)
+	transformTimer.TextXAlignment = Enum.TextXAlignment.Right
+	transformTimer.ZIndex = 2
+
+	local transformTitle = UiTheme.Label(transformCard, Enum.Font.GothamBold, 11, Colors.Text)
+	transformTitle.Name = "Title"
+	transformTitle.Size = UDim2.new(1, -14, 1, -36)
+	transformTitle.Position = UDim2.fromOffset(7, 27)
+	transformTitle.TextWrapped = true
+	transformTitle.TextYAlignment = Enum.TextYAlignment.Top
+	transformTitle.ZIndex = 2
+
+	local transformPulse = TweenService:Create(
+		transformStroke,
+		TweenInfo.new(0.6, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
+		{ Transparency = 0 }
+	)
+
 	-- ---------- Ligne d'infos au-dessus de la barre ----------
 	local infoBar = Instance.new("Frame")
 	infoBar.Name = "InfoBar"
@@ -327,27 +425,18 @@ function AbilityHotbarView.Mount(abilityCooldownSignal: BindableEvent?)
 	end
 
 	-- ---------- Rafraîchissements ----------
-	local function abilityForSlot(speciesId: string, slot: string): string?
-		local species = InsectData[speciesId]
-		if not species then
-			return nil
-		end
-		for _, id in ipairs(species.Abilities) do
-			local definition = AbilityCatalog[id]
-			if definition and definition.Slot == slot then
-				return id
-			end
-		end
-		return nil
+	-- Pouvoirs de la forme active (insecte ou homme-insecte), comme CombatService.
+	local function abilityForSlot(slot: string): (string?, AbilityCatalog.AbilityDefinition?)
+		return InsectForms.FindForSlot(InsectForms.ActiveAbilities(player), slot)
 	end
 
-	local function passiveList(speciesId: string): string
-		local species = InsectData[speciesId]
-		if not species then
-			return ""
-		end
+	local function abilityLabel(id: string, definition: AbilityCatalog.AbilityDefinition?): string
+		return (definition and definition.Name) or prettify(id)
+	end
+
+	local function passiveList(): string
 		local names = {}
-		for _, id in ipairs(species.Abilities) do
+		for _, id in ipairs(InsectForms.ActiveAbilities(player)) do
 			local definition = AbilityCatalog[id]
 			if definition and definition.Slot == "Passive" and ACTIVE_PASSIVES[id] then
 				table.insert(names, prettify(id))
@@ -375,8 +464,8 @@ function AbilityHotbarView.Mount(abilityCooldownSignal: BindableEvent?)
 			local text: string
 			local enabled = true
 			if slot == "LeftClick" then
-				local special = abilityForSlot(speciesId, "LeftClick")
-				text = if special then prettify(special) else "Morsure"
+				local special, specialDefinition = abilityForSlot("LeftClick")
+				text = if special then abilityLabel(special, specialDefinition) else "Morsure"
 				enabled = stage ~= "Oeuf" and stage ~= "Cocon"
 			elseif slot == "C" then
 				enabled = DIGGERS[speciesId] == true and (isAdult or stage == "Larve")
@@ -385,8 +474,8 @@ function AbilityHotbarView.Mount(abilityCooldownSignal: BindableEvent?)
 					then string.format("Creuser · force %d (V)", if type(strength) == "number" then strength else 2)
 					else "—"
 			else
-				local id = abilityForSlot(speciesId, slot)
-				text = if id then prettify(id) else "—"
+				local id, definition = abilityForSlot(slot)
+				text = if id then abilityLabel(id, definition) else "—"
 				enabled = id ~= nil and isAdult
 				if id and not isAdult then
 					text ..= "\n(adulte)"
@@ -405,7 +494,6 @@ function AbilityHotbarView.Mount(abilityCooldownSignal: BindableEvent?)
 	end
 
 	local function refreshInfo()
-		local speciesId = stringAttribute("Species") or ""
 		local parts = {}
 		local carried = stringAttribute("CarriedFoodType")
 		if carried then
@@ -422,7 +510,7 @@ function AbilityHotbarView.Mount(abilityCooldownSignal: BindableEvent?)
 		if #materials > 0 then
 			table.insert(parts, "🧱 " .. table.concat(materials, " ") .. " → ramenez-les au nid")
 		end
-		local passives = passiveList(speciesId)
+		local passives = passiveList()
 		if passives ~= "" then
 			table.insert(parts, "✨ Passifs : " .. passives)
 		end
@@ -470,7 +558,7 @@ function AbilityHotbarView.Mount(abilityCooldownSignal: BindableEvent?)
 		lastKills = kills
 	end
 
-	for _, attribute in ipairs({ "Species", "Stage", "DigStrength" }) do
+	for _, attribute in ipairs({ "Species", "Stage", "DigStrength", "Transformed", "CanTransform", "Level" }) do
 		player:GetAttributeChangedSignal(attribute):Connect(refreshSlots)
 	end
 	local watched = { "CarriedFoodType", "Growth", "Stage", "IsMother", "Species", "Caste" }
@@ -519,13 +607,91 @@ function AbilityHotbarView.Mount(abilityCooldownSignal: BindableEvent?)
 		end
 	end)
 
+	-- ---------- Carte de transformation ----------
+	-- États lus dans les attributs répliqués (posés par TransformService) ; heures = horloge serveur.
+	local transformState = ""
+	-- Renvoie vrai tant qu'un compte à rebours (forme active ou recharge) doit être animé.
+	local function updateTransformCard(): boolean
+		local speciesId = stringAttribute("Species") or ""
+		local available = InsectForms.CanTransformSpecies(speciesId) and player:GetAttribute("IsMother") ~= true
+		transformCard.Visible = available
+		if not available then
+			transformState = ""
+			transformPulse:Cancel()
+			hybridGlow.Visible = false
+			return false
+		end
+		local config = InsectForms.Get(speciesId)
+		local now = workspace:GetServerTimeNow()
+		local state: string
+		local remaining = 0
+		if player:GetAttribute("Transformed") == true then
+			state = "Active"
+			remaining = math.max(0, numberAttribute("TransformEndsAt") - now)
+		elseif numberAttribute("TransformCooldownUntil") > now then
+			state = "Cooldown"
+			remaining = numberAttribute("TransformCooldownUntil") - now
+		elseif player:GetAttribute("CanTransform") == true then
+			state = "Ready"
+		else
+			state = "Locked"
+		end
+
+		if state ~= transformState then
+			local previous = transformState
+			transformState = state
+			transformTrack.Visible = state == "Active"
+			transformVeil.Visible = state == "Cooldown"
+			transformTimer.Text = ""
+			local enabled = state == "Ready" or state == "Active"
+			transformTitle.TextColor3 = if enabled then Colors.Text else Colors.Muted
+			transformKey.BackgroundColor3 = if state == "Locked" then Colors.Track else HYBRID_ACCENT
+			transformKey.TextColor3 = if state == "Locked" then Colors.Muted else Colors.AccentDark
+			-- Prête : contour pulsant ; active : liseré autour de toute la barre (forme hybride).
+			if state == "Ready" then
+				transformPulse:Play()
+				if previous ~= "" then
+					UiTheme.Pop(transformCard, 0.85, 0.32)
+				end
+			else
+				transformPulse:Cancel()
+				transformStroke.Transparency = if state == "Active" then 0 else 0.55
+			end
+			hybridGlow.Visible = state == "Active"
+			if state == "Active" then
+				hybridGlowStroke.Transparency = 0.6
+				UiTheme.Tween(hybridGlowStroke, 0.35, { Transparency = 0.1 })
+			end
+		end
+
+		if state == "Locked" then
+			transformTitle.Text = if player:GetAttribute("Stage") == "Adulte"
+				then string.format("Homme-insecte\nNiv. %d", config.TransformLevel)
+				else string.format("Adulte\nNiv. %d", config.TransformLevel)
+		elseif state == "Ready" then
+			transformTitle.Text = "Homme-insecte\nprêt !"
+		elseif state == "Active" then
+			transformTitle.Text = "Forme hybride\n(Y = retour)"
+			transformFill.Size = UDim2.fromScale(math.clamp(remaining / math.max(config.TransformDuration, 1), 0, 1), 1)
+		else
+			transformTitle.Text = "Recharge"
+			transformVeil.Size = UDim2.fromScale(1, math.clamp(remaining / math.max(config.TransformCooldown, 1), 0, 1))
+		end
+		if state == "Active" or state == "Cooldown" then
+			transformTimer.Text = string.format("%ds", math.ceil(remaining))
+			return remaining > 0
+		end
+		return false
+	end
+
 	-- ---------- Recharges ----------
 	local ticking = false
 	local function tickCooldowns()
 		ticking = true
 		while true do
 			local now = os.clock()
-			local anyActive = false
+			-- La carte de transformation profite de la même boucle à 10 Hz.
+			local anyActive = updateTransformCard()
 			for _, card in pairs(cards) do
 				if card.CooldownEnd > 0 then
 					local remaining = card.CooldownEnd - now
@@ -559,7 +725,14 @@ function AbilityHotbarView.Mount(abilityCooldownSignal: BindableEvent?)
 	if abilityCooldownSignal then
 		abilityCooldownSignal.Event:Connect(function(slot: string, seconds: number)
 			local card = cards[slot]
-			if card and typeof(seconds) == "number" and seconds > 0 then
+			if card and typeof(seconds) == "number" and seconds <= 0 then
+				-- Changement de forme : la nouvelle attaque de ce slot est libre. Un tween court remplace
+				-- (et annule) celui de la jauge précédente, qu'une affectation directe ne stopperait pas.
+				card.CooldownEnd = 0
+				card.Timer.Text = ""
+				card.SweepEdge.Visible = false
+				UiTheme.Tween(card.Cooldown, 0.05, { Size = COOLDOWN_EMPTY })
+			elseif card and typeof(seconds) == "number" and seconds > 0 then
 				card.CooldownStart = os.clock()
 				card.CooldownEnd = card.CooldownStart + seconds
 				card.Cooldown.Size = COOLDOWN_FULL
@@ -571,6 +744,25 @@ function AbilityHotbarView.Mount(abilityCooldownSignal: BindableEvent?)
 			end
 		end)
 	end
+
+	-- Transformation : rafraîchit la carte et relance la boucle si un compte à rebours démarre.
+	local function refreshTransform()
+		if updateTransformCard() and not ticking then
+			task.spawn(tickCooldowns)
+		end
+	end
+	for _, attribute in ipairs({ "Species", "Stage", "IsMother", "CanTransform", "Transformed", "TransformEndsAt", "TransformCooldownUntil" }) do
+		player:GetAttributeChangedSignal(attribute):Connect(refreshTransform)
+	end
+	refreshTransform()
+	UserInputService.InputBegan:Connect(function(input: InputObject)
+		if (input.KeyCode == Enum.KeyCode.Y or input.KeyCode == Enum.KeyCode.ButtonSelect)
+			and UserInputService:GetFocusedTextBox() == nil
+			and transformCard.Visible
+		then
+			UiTheme.Pop(transformCard, 0.88, 0.24)
+		end
+	end)
 end
 
 return AbilityHotbarView

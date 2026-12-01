@@ -23,7 +23,7 @@ local AnimalData: { [string]: AnimalInfo } = {
 		AttackDamage = 120,
 		CanBeHunted = false,
 		MeatReward = 0,
-		SpecialMechanic = "PiqueDuCiel",
+		SpecialMechanic = "PiqueDuCielGeant",
 		Description = "Patrouille depuis les branches et fond sur les insectes non camouflés.",
 	},
 	Cameleon = {

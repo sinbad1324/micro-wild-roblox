@@ -12,6 +12,7 @@ local ServerScriptService = game:GetService("ServerScriptService")
 
 local InsectBodyPlans = require(ReplicatedStorage.shared.InsectBodyPlans)
 local EvolutionTraits = require(ReplicatedStorage.shared.EvolutionTraits)
+local MasteryQuests = require(ReplicatedStorage.shared.MasteryQuests)
 local Remotes = require(ReplicatedStorage.shared.Remotes)
 local GrowthAndNestService = require(ServerScriptService.services.GrowthAndNestService)
 local EvolutionDomain = require(ServerScriptService.domain.EvolutionDomain)
@@ -31,6 +32,8 @@ type Profile = {
 	BestLevel: number,
 	BestLifeSeconds: number,
 	BestLifeKills: number,
+	-- Quêtes de maîtrise (MasteryQuests) : compteurs cumulés sur toutes les vies.
+	Mastery: { [string]: number },
 }
 
 local DAILY_BASE_POINTS = 50 -- x jour de série (plafonné à 7)
@@ -52,6 +55,7 @@ local function newProfile(): Profile
 	return {
 		EvolutionPoints = 0, Kills = 0, Deaths = 0, Mutations = {}, ReachedAdult = false,
 		DailyStreak = 0, LastDailyDay = 0, BestLevel = 0, BestLifeSeconds = 0, BestLifeKills = 0,
+		Mastery = {},
 	}
 end
 
@@ -74,6 +78,13 @@ local function sanitize(raw: unknown): Profile
 	for _, field in ipairs({ "DailyStreak", "LastDailyDay", "BestLevel", "BestLifeSeconds", "BestLifeKills" }) do
 		if typeof(data[field]) == "number" then
 			(profile :: any)[field] = math.max(0, math.floor(data[field]))
+		end
+	end
+	if typeof(data.Mastery) == "table" then
+		for kind, value in pairs(data.Mastery :: { [any]: any }) do
+			if typeof(kind) == "string" and typeof(value) == "number" and value == value then
+				profile.Mastery[kind] = math.max(0, math.floor(value))
+			end
 		end
 	end
 	if typeof(data.Mutations) == "table" then
@@ -141,6 +152,12 @@ local function saveProfile(player: Player)
 				for id in pairs(profile.Mutations) do
 					merged.Mutations[id] = true
 				end
+				-- Compteurs de maîtrise : ne font que croître, on garde le max de chaque compteur.
+				local mastery = table.clone(stored.Mastery)
+				for kind, value in pairs(profile.Mastery) do
+					mastery[kind] = math.max(mastery[kind] or 0, value)
+				end
+				merged.Mastery = mastery
 				return merged
 			end)
 		end)
@@ -321,6 +338,42 @@ end
 -- Remplacé au démarrage (QuestService) : action de jeu ("Chasse"/"Manger"/"Travail"/"Niveau"...).
 function ProgressionService.ActionHook(_player: Player, _kind: string, _amount: number) end
 
+-- ============================================================
+-- Quêtes de maîtrise : bonus permanents (MasteryQuests, appliqués par EvolutionTraits.Totals)
+-- ============================================================
+
+-- Attributs lus par le HUD (quête en cours) et par EvolutionTraits (bonus des quêtes accomplies).
+local function publishMastery(player: Player, profile: Profile)
+	local rank = MasteryQuests.RankFor(profile.Mastery)
+	player:SetAttribute("MasteryRank", rank)
+	local current = MasteryQuests.LIST[rank + 1]
+	player:SetAttribute("MasteryProgress", if current then profile.Mastery[current.Kind] or 0 else nil)
+	return rank
+end
+
+function ProgressionService.RecordMastery(player: Player, kind: string, amount: number)
+	local profile = profiles[player]
+	if not profile or amount <= 0 then
+		return
+	end
+	local before = MasteryQuests.RankFor(profile.Mastery)
+	local value = profile.Mastery[kind] or 0
+	profile.Mastery[kind] = if MasteryQuests.MAX_KINDS[kind] then math.max(value, math.floor(amount)) else value + math.floor(amount)
+	local after = publishMastery(player, profile)
+	for rank = before + 1, after do
+		local quest = MasteryQuests.LIST[rank]
+		ProgressionService.AddEvolutionPoints(player, quest.Points)
+		Remotes.Get("NotifyClient"):FireClient(
+			player,
+			string.format("🏅 Maîtrise %d accomplie : %s → %s (permanent) +%d PE", rank, quest.Text, quest.Reward, quest.Points),
+			"info"
+		)
+	end
+	if after > before then
+		EvolutionDomain.ApplyLevel(player) -- vie / vitesse recalculées avec le nouveau bonus
+	end
+end
+
 -- Récompense quotidienne : série de jours consécutifs, plafonnée à 7 jours.
 local function claimDaily(player: Player, profile: Profile)
 	local today = os.time() // 86400
@@ -353,6 +406,12 @@ function ProgressionService.ResetExperience(player: Player)
 	player:SetAttribute("PendingTraitChoices", nil)
 	player:SetAttribute("Caste", nil)
 	player:SetAttribute("RoyalJelly", nil)
+	-- Forme homme-insecte propre à une vie : effacée AVANT ApplyLevel (bonus de vie/vitesse retirés) ;
+	-- la minuterie de retour de TransformService devient sans effet (jeton invalidé).
+	player:SetAttribute("CanTransform", nil)
+	player:SetAttribute("Transformed", nil)
+	player:SetAttribute("TransformEndsAt", nil)
+	player:SetAttribute("TransformCooldownUntil", nil)
 	xpBySource[player] = nil
 	EvolutionDomain.ApplyLevel(player)
 end
@@ -493,6 +552,7 @@ local function onPlayerAdded(player: Player)
 	end
 	profiles[player] = profile
 	refreshLeaderstats(player)
+	publishMastery(player, profile)
 	task.delay(6, function() -- après l'écran de chargement, pour qu'on voie la récompense
 		if profiles[player] == profile then
 			claimDaily(player, profile)

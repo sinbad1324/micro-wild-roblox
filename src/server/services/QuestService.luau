@@ -120,6 +120,7 @@ local function complete(player: Player, index: number)
 	local xp = math.max(15, xpNext * 0.35) * factor
 	local done = ((player:GetAttribute("QuestsDone") :: number?) or 0) + 1
 	player:SetAttribute("QuestsDone", done)
+	ProgressionService.RecordMastery(player, "Defis", 1)
 	ProgressionService.AddEvolutionPoints(player, points)
 	local source = EvolutionTraits.MainXpSource((player:GetAttribute("Species") :: string?) or "") or "Manger"
 	-- Différé : un passage de niveau relance Record ("Niveau") pendant qu'on parcourt les défis.
@@ -143,6 +144,8 @@ function QuestService.Record(player: Player, kind: string, amount: number)
 	if player.Parent == nil or player:GetAttribute("HasConfirmedSpawn") ~= true then
 		return
 	end
+	-- Quêtes de maîtrise (permanentes) : mêmes actions, compteurs cumulés et sauvegardés.
+	ProgressionService.RecordMastery(player, kind, amount)
 	local active = ensure(player)
 	local changed = false
 	for i = #active, 1, -1 do

@@ -40,6 +40,7 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local InsectBodyPlans = require(ReplicatedStorage.shared.InsectBodyPlans)
+local InsectForms = require(ReplicatedStorage.shared.InsectForms)
 local PlayableAnimals = require(ReplicatedStorage.shared.PlayableAnimals)
 
 type BodyPlan = InsectBodyPlans.BodyPlan
@@ -1235,6 +1236,121 @@ local function buildAdult(ctx: Ctx, withWings: boolean)
 end
 
 -- ============================================================
+-- Homme-insecte (forme hybride bipède, voir TransformService)
+-- ============================================================
+
+-- Bipède en blocs aux couleurs de l'espèce : bassin + torse, abdomen dans le dos, tête de l'espèce
+-- sur un cou, 2 pattes à IK (Anim "Leg", Index 1 : l'animateur les fait alterner gauche/droite) et
+-- 2 bras "Claw" qui frappent à chaque morsure. Unités insecte (× ctx.s), y mesuré depuis le sol.
+local HYBRID_WING_BACK: { [string]: boolean } = { Elytra = true, Folded = true, Tent = true }
+
+local function buildHybrid(ctx: Ctx)
+	local plan = ctx.plan
+	local base = computeLayout(plan)
+	local s = ctx.s
+	local hipY = 1.0
+	local torsoTop = 1.78
+
+	-- Bassin et torse (plastron clair sur le devant).
+	ellipsoid(ctx, "Pelvis", at(ctx, 0, hipY + 0.05, 0), Vector3.new(0.6, 0.26, 0.36), "Secondary")
+	ellipsoid(ctx, "Torso", at(ctx, 0, 1.47, 0), Vector3.new(0.78, 0.62, 0.42), "Primary")
+	ellipsoid(ctx, "ChestPlate", at(ctx, 0, 1.5, -0.22), Vector3.new(0.5, 0.42, 0.04), "Secondary")
+	limb(ctx, "Neck", at(ctx, 0, torsoTop - 0.08, 0), at(ctx, 0, 1.98, -0.03), 0.18, "Secondary")
+
+	-- Abdomen de l'espèce porté dans le dos (raccourci) : sert aussi de repère aux élytres et à la queue.
+	local back = table.clone(base)
+	back.H = hipY + 0.1
+	back.abdLen = math.min(base.abdLen, 1.1) * 0.8
+	back.abdW = math.min(base.abdW, 0.9) * 0.85
+	back.abdH = math.min(base.abdH, 0.75) * 0.85
+	back.abdZ = 0.16 + back.abdLen / 2
+	back.thoraxZ = 0
+	back.thoraxLen = 0.42
+	back.thoraxW = 0.78
+	back.thoraxH = 0.62
+	buildAbdomen(ctx, back, plan.Wings == "Elytra")
+	buildTail(ctx, back)
+	buildGlowAndBubble(ctx, back)
+
+	-- Ailes : membranes attachées derrière les épaules ; élytres / ailes repliées sur l'abdomen.
+	local wingLayout = back
+	if not HYBRID_WING_BACK[plan.Wings] then
+		wingLayout = table.clone(back)
+		wingLayout.thoraxZ = 0.2
+		wingLayout.H = 1.6 - 0.05 - back.thoraxH * 0.45 -- racine des ailes à y = 1.6
+	end
+	buildWings(ctx, wingLayout)
+
+	-- Tête de l'espèce posée sur le cou (la part "Head" sert de pivot de cou à l'animateur).
+	local head = withHead(base, 2.0, -0.04, math.clamp(base.headR * 0.8, 0.24, 0.38))
+	buildHead(ctx, head)
+	buildEyes(ctx, head)
+	buildAntennae(ctx, head)
+	buildJaws(ctx, head)
+	if plan.Horn then
+		-- Hercule : corne thoracique qui monte derrière la tête puis passe au-dessus.
+		local hornBase = at(ctx, 0, torsoTop - 0.02, 0.15)
+		local hornMid = at(ctx, 0, 2.6, 0.08)
+		limb(ctx, "ThoraxHorn", hornBase, hornMid, 0.2, "Primary")
+		limb(ctx, "ThoraxHorn", hornMid, at(ctx, 0, 2.48, -0.78), 0.15, "Primary")
+	end
+
+	-- Bras : épaule -> coude -> poing (ou faux de mante, pince de scorpion). Les mains restent
+	-- au-dessus du bas du bassin pour ne pas allonger la boîte du HumanoidRootPart.
+	local frontLimbs = plan.FrontLimbs
+	for _, side in ipairs(SIDES) do
+		local shoulder = at(ctx, side * 0.47, 1.66, 0)
+		local elbow = at(ctx, side * 0.52, 1.36, -0.06)
+		setAnim(ctx, "Claw", side, 1, shoulder)
+		ellipsoid(ctx, "ShoulderPad", shoulder, Vector3.one * 0.24, "Secondary")
+		limb(ctx, "ArmUpper", shoulder, elbow, 0.17, "Primary")
+		if frontLimbs == "Raptorial" then
+			-- Mante : avant-bras en faux replié vers l'avant, garni d'épines.
+			local blade = at(ctx, side * 0.46, 1.62, -0.62)
+			limb(ctx, "RaptorTibia", elbow, blade, 0.12, "Secondary")
+			for i = 1, 3 do
+				local spikeBase = elbow:Lerp(blade, i / 4)
+				limb(ctx, "RaptorSpike", spikeBase, spikeBase + Vector3.new(0, -0.1, 0.03) * s, 0.04, "Dark")
+			end
+		elseif frontLimbs == "Pincers" then
+			local hand = at(ctx, side * 0.54, 1.2, -0.38)
+			limb(ctx, "PincerArm", elbow, hand, 0.14, "Primary")
+			ellipsoid(ctx, "PincerHand", hand, Vector3.new(0.26, 0.2, 0.34), "Primary")
+			for _, finger in ipairs(SIDES) do
+				local fingerBase = hand + Vector3.new(finger * 0.06, 0, -0.14) * s
+				limb(ctx, "PincerFinger", fingerBase, fingerBase + Vector3.new(finger * 0.02, 0, -0.26) * s, 0.08, "Secondary")
+			end
+		else
+			local wrist = at(ctx, side * 0.53, 1.12, -0.16)
+			limb(ctx, "ArmFore", elbow, wrist, 0.15, "Secondary")
+			ellipsoid(ctx, "Fist", wrist + Vector3.new(0, -0.05, -0.02) * s, Vector3.one * 0.2, "Dark")
+		end
+	end
+	setAnim(ctx, nil)
+
+	-- Jambes à IK (contrat de buildLegPair) : cuisse "Upper" + IKKnee/IKToe, tibia et pied "Lower".
+	-- Genou légèrement vers l'avant (-Z) : le pôle de l'IK plie la jambe dans le bon sens.
+	for _, side in ipairs(SIDES) do
+		local hip = at(ctx, side * 0.2, hipY, 0)
+		local knee = at(ctx, side * 0.23, 0.55, -0.1)
+		local ankle = at(ctx, side * 0.23, 0.1, 0.02)
+		local toe = at(ctx, side * 0.23, 0.05, -0.22)
+		setAnim(ctx, "Leg", side, 1, hip)
+		local thigh = limb(ctx, "LegFemur", hip, knee, 0.22, "Primary")
+		local shin = limb(ctx, "LegTibia", knee, ankle, 0.18, "Secondary")
+		local foot = limb(ctx, "LegTarsus", ankle, toe, 0.14, "Dark")
+		if thigh and shin and foot then
+			thigh:SetAttribute("IKKnee", knee - hip)
+			thigh:SetAttribute("IKToe", toe - hip)
+			thigh:SetAttribute("LegSeg", "Upper")
+			shin:SetAttribute("LegSeg", "Lower")
+			foot:SetAttribute("LegSeg", "Lower")
+		end
+	end
+	setAnim(ctx, nil)
+end
+
+-- ============================================================
 -- Oeuf, larves, cocon
 -- ============================================================
 
@@ -1745,10 +1861,11 @@ end
 -- Corps d'animal jouable : le modèle de l'IA (réduit) est gardé TEL QUEL (Root + AnimWelds + membres
 -- articulés en chaînes) et sa Root est soudée au root du joueur. Tag "PlayerAnimal" : il est animé
 -- par AnimalAnimationController comme les animaux de l'IA, sans être une cible "Animal".
-local function buildAnimalBody(character: Model, root: BasePart, container: Model, speciesId: string, groundY: number): boolean
-	local model = PlayableAnimals.BuildScaled(speciesId, character:GetScale())
-	local modelRoot = model and model.PrimaryPart
-	if not model or not modelRoot then
+-- Soude un modèle complet (PrimaryPart obligatoire) au root du joueur, pattes posées au sol, à
+-- l'intérieur du conteneur (HideDefaultAvatar supprime toute part posée ailleurs).
+local function mountModel(model: Model, root: BasePart, container: Model, groundY: number): boolean
+	local modelRoot = model.PrimaryPart
+	if not modelRoot then
 		return false
 	end
 	-- Pattes au sol : le point le plus bas du modèle est posé à la hauteur du sol sous le root.
@@ -1769,6 +1886,7 @@ local function buildAnimalBody(character: Model, root: BasePart, container: Mode
 			descendant.CanQuery = false
 			descendant.CanTouch = false
 			descendant.Massless = true
+			descendant.Anchored = false -- modèles importés de Studio souvent ancrés
 		end
 	end
 	local shift = CFrame.new(0, groundY - minY, 0)
@@ -1786,12 +1904,57 @@ local function buildAnimalBody(character: Model, root: BasePart, container: Mode
 	mount.C0 = shift
 	mount.C1 = CFrame.identity
 	mount.Parent = modelRoot
-	CollectionService:AddTag(model, "PlayerAnimal")
 	model.Parent = container
 	return true
 end
 
-function InsectVisualService.ApplyVisual(character: Model, speciesId: string, stage: string, mutationId: string?)
+local function buildAnimalBody(character: Model, root: BasePart, container: Model, speciesId: string, groundY: number): boolean
+	local model = PlayableAnimals.BuildScaled(speciesId, character:GetScale())
+	if not model then
+		return false
+	end
+	CollectionService:AddTag(model, "PlayerAnimal")
+	return mountModel(model, root, container, groundY)
+end
+
+-- Rig optionnel fourni dans Studio : ReplicatedStorage.Assets.HybridRigs.<nom>. Absent = nil, sans
+-- avertissement (le corps procédural est alors construit).
+local function findRig(name: string?): Model?
+	if not name then
+		return nil
+	end
+	local assets = ReplicatedStorage:FindFirstChild("Assets")
+	local rigs = assets and assets:FindFirstChild("HybridRigs")
+	local rig = rigs and rigs:FindFirstChild(name)
+	if rig and rig:IsA("Model") then
+		return rig :: Model
+	end
+	return nil
+end
+
+-- Clone et soude un rig Studio à l'échelle du personnage ; faux si absent ou sans PrimaryPart.
+local function mountRig(name: string?, character: Model, root: BasePart, container: Model, groundY: number): boolean
+	local rig = findRig(name)
+	if not rig or not rig.PrimaryPart then
+		return false
+	end
+	local clone = rig:Clone() :: Model
+	clone:ScaleTo(character:GetScale())
+	return mountModel(clone, root, container, groundY)
+end
+
+-- Forme homme-insecte d'un personnage joueur (attribut Transformed posé par TransformService).
+local function isHybridCharacter(character: Model, speciesId: string, stage: string): boolean
+	local player = Players:GetPlayerFromCharacter(character)
+	return player ~= nil
+		and stage == "Adulte"
+		and player:GetAttribute("Transformed") == true
+		and InsectForms.CanTransformSpecies(speciesId)
+end
+
+-- `form` : "Hybride" = homme-insecte, "Insecte" = forme normale ; nil = déduit de l'attribut
+-- Transformed du joueur (tout appelant existant, même une transition de stade en cours, garde la bonne forme).
+function InsectVisualService.ApplyVisual(character: Model, speciesId: string, stage: string, mutationId: string?, form: string?)
 	local rootPart = character:WaitForChild("HumanoidRootPart", 5)
 	if not rootPart or not rootPart:IsA("BasePart") then
 		return
@@ -1841,9 +2004,23 @@ function InsectVisualService.ApplyVisual(character: Model, speciesId: string, st
 	elseif stage == "Cocon" then
 		ctx.s = character:GetScale() * 1.3
 		buildCocoon(ctx)
+	elseif stage == "Adulte" and InsectForms.CanTransformSpecies(speciesId)
+		and (if form ~= nil then form == "Hybride" else isHybridCharacter(character, speciesId, stage))
+	then
+		-- Homme-insecte : rig Studio s'il existe, sinon bipède procédural (taille bornée : une espèce
+		-- minuscule ou géante donne quand même un combattant à hauteur des autres).
+		local config = InsectForms.Get(speciesId)
+		container:SetAttribute("Form", "Hybride")
+		if not mountRig(config.HybridModel, character, root, container, ctx.groundY) then
+			ctx.s = character:GetScale() * math.clamp(plan.Length, 0.85, 1.3) * config.HybridScale
+			buildHybrid(ctx)
+		end
 	elseif stage == "Adulte" then
-		local wingsUnlocked = plan.Wings ~= "None"
-		buildAdult(ctx, wingsUnlocked)
+		local insectModel = if InsectForms.CanTransformSpecies(speciesId) then InsectForms.Get(speciesId).InsectModel else nil
+		if not mountRig(insectModel, character, root, container, ctx.groundY) then
+			local wingsUnlocked = plan.Wings ~= "None"
+			buildAdult(ctx, wingsUnlocked)
+		end
 	elseif stage == "Mue" then
 		ctx.pale = 0.45 -- carapace molle, encore claire
 		ctx.s = character:GetScale() * plan.Length * 1.5
@@ -1902,6 +2079,11 @@ function InsectVisualService.BuildCarcassTemplate(character: Model): Model?
 			descendant.Transparency = (descendant:GetAttribute(BASE_TRANSPARENCY_ATTRIBUTE) :: number?) or 0
 			descendant.Color = descendant.Color:Lerp(Color3.fromRGB(70, 55, 40), 0.35)
 			descendant.CanQuery = true -- la carcasse doit être "trouvable" (proximité, abri)
+			-- Membre d'origine (patte, antenne...) : FoodService arrache ces groupes au découpage.
+			local anim = descendant:GetAttribute("Anim")
+			if type(anim) == "string" then
+				descendant:SetAttribute("Piece", anim .. "_" .. tostring(descendant:GetAttribute("Side")) .. "_" .. tostring(descendant:GetAttribute("Index")))
+			end
 			descendant:SetAttribute("Anim", nil) -- une carcasse ne s'anime plus
 			if descendant.Material == Enum.Material.Neon then
 				descendant.Material = Enum.Material.SmoothPlastic

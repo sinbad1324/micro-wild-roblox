@@ -14,6 +14,8 @@ local Players = game:GetService("Players")
 local Lighting = game:GetService("Lighting")
 local CollectionService = game:GetService("CollectionService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Breathing = require(ReplicatedStorage.shared.Breathing)
+local Remotes = require(ReplicatedStorage.shared.Remotes)
 local RunService = game:GetService("RunService")
 local ServerScriptService = game:GetService("ServerScriptService")
 
@@ -52,9 +54,11 @@ local TEMP_RATE_OUTSIDE = 0.008
 local TEMP_RATE_SHELTER = 0.1
 -- Dégâts de froid progressifs : plein tarif à 10°C sous le minimum de l'espèce.
 local HYPOTHERMIA_DAMAGE_PER_SECOND = 0.75
-local OXYGEN_DRAIN_PER_SECOND = 2
-local OXYGEN_REGEN_PER_SECOND = 7.5
-local DROWN_DAMAGE_PER_SECOND = 1.5
+-- Oxygène : vitesses par mode respiratoire dans shared/Breathing. À 0 : dégâts en part de la vie max.
+local SUFFOCATE_DAMAGE_FRACTION = 0.05 -- par seconde
+local SUFFOCATE_WARNING = 35 -- avertissement sous ce niveau
+local OUT_OF_WATER_SLOW = 0.2 -- un poisson hors de l'eau ne fait que se débattre
+local OUT_OF_WATER_MODIFIER_KEY = "OutOfWater"
 local SWIM_DRINK_PER_SECOND = 3
 
 -- Listes taguées relues UNE fois par tick (pas une allocation par joueur et par fonction).
@@ -62,23 +66,6 @@ local warmSpots: { Instance } = {}
 local pondZones: { Instance } = {}
 local shelters: { Instance } = {}
 
-local function hasOxygenPassive(speciesId: string): boolean
-	local species = InsectData[speciesId]
-	if not species then
-		return false
-	end
-	for _, abilityId in ipairs(species.Abilities) do
-		local definition = AbilityCatalog[abilityId]
-		if definition and definition.Primitive == "Utility" and definition.Range == 0 and definition.Power >= 60 then
-			-- BulleOxygene/TubaRespiratoire/BranchiesAquatiques/ClocheDePlongeeToile : toutes
-			-- encodées avec un Power élevé représentant une réserve d'air en secondes.
-			if string.find(abilityId, "Oxygene") or string.find(abilityId, "Tuba") or string.find(abilityId, "Branchies") or string.find(abilityId, "Cloche") then
-				return true
-			end
-		end
-	end
-	return false
-end
 
 -- Sous terre (galerie creusée, salle de la souche, terrier) = du Terrain solide au-dessus de la
 -- tête. L'eau est ignorée : nager au fond de la mare n'est pas "être à l'abri".
@@ -238,20 +225,45 @@ local function survivalTick(player: Player, seasonInfo: SeasonConfig.SeasonInfo,
 	-- Oxygène : seules les espèces plongeuses sans passif respiratoire se noient. Les petits
 	-- des espèces aquatiques (oeuf, larve, nymphe, cocon) respirent sous l'eau (branchies).
 	local aquaticYoung = stage ~= "Adulte" and (GameConstants.AQUATIC_LARVA_SPECIES[speciesId] == true or species.Category == "Aquatique")
-	if aquaticYoung then
-		player:SetAttribute("Oxygen", 100)
-	elseif species.CanSwim and not hasOxygenPassive(speciesId) then
-		local submerged = isPlayerSubmerged(rootPart)
-		local oxygen = (player:GetAttribute("Oxygen") :: number) or 100
-		if submerged then
-			oxygen = math.clamp(oxygen - OXYGEN_DRAIN_PER_SECOND * TICK_SECONDS, 0, 100)
-			if oxygen <= 0 then
-				humanoid:TakeDamage(DROWN_DAMAGE_PER_SECOND * TICK_SECONDS)
-			end
-		else
-			oxygen = math.clamp(oxygen + OXYGEN_REGEN_PER_SECOND * TICK_SECONDS, 0, 100)
+	local breathing = Breathing.For(speciesId, aquaticYoung)
+	local waterLevel = workspace:GetAttribute("PondWaterLevel") :: number?
+	local inWater = isPlayerSubmerged(rootPart)
+	local depth = if waterLevel and inWater then waterLevel - rootPart.Position.Y else 0
+	-- Bon milieu pour respirer ? (l'oeuf et le cocon, immobiles au nid, ne s'asphyxient pas)
+	local canBreathe: boolean
+	if stage == "Oeuf" or stage == "Cocon" then
+		canBreathe = true
+	elseif Breathing.BreathesWater(breathing) then
+		canBreathe = inWater
+	elseif breathing.Kind == "Tuba" then
+		canBreathe = not inWater or depth <= Breathing.SNORKEL_DEPTH -- siphon hors de l'eau
+	else
+		-- Air / réserve : on flotte à la surface, on ne se noie que la tête sous l'eau.
+		canBreathe = not inWater or depth < Breathing.AIR_SUBMERGED_DEPTH
+	end
+	local oxygen = (player:GetAttribute("Oxygen") :: number?) or 100
+	local before = oxygen
+	if canBreathe then
+		oxygen = math.clamp(oxygen + breathing.Regen * TICK_SECONDS, 0, 100)
+	else
+		oxygen = math.clamp(oxygen - breathing.Drain * TICK_SECONDS, 0, 100)
+		if oxygen <= 0 then
+			humanoid:TakeDamage(humanoid.MaxHealth * SUFFOCATE_DAMAGE_FRACTION * TICK_SECONDS)
 		end
-		player:SetAttribute("Oxygen", MathUtils.RoundToDecimal(oxygen, 1))
+	end
+	if before >= SUFFOCATE_WARNING and oxygen < SUFFOCATE_WARNING then
+		Remotes.Get("NotifyClient"):FireClient(
+			player,
+			if Breathing.BreathesWater(breathing) then "🐟 Vous suffoquez hors de l'eau : retournez dans l'eau !" else "🫧 Plus d'air : remontez respirer !",
+			"warning"
+		)
+	end
+	player:SetAttribute("Oxygen", MathUtils.RoundToDecimal(oxygen, 1))
+	-- Branchies hors de l'eau : on se débat sur place (le client fait les sursauts).
+	if breathing.Kind == "Branchies" and not inWater and stage ~= "Oeuf" and stage ~= "Cocon" then
+		MovementService.AddModifier(player, OUT_OF_WATER_MODIFIER_KEY, "Multiplier", OUT_OF_WATER_SLOW)
+	else
+		MovementService.RemoveModifier(player, OUT_OF_WATER_MODIFIER_KEY)
 	end
 
 	-- Boire en nageant / en patinant sur la mare (sauf gelée en hiver).

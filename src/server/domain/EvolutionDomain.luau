@@ -9,6 +9,7 @@ local ServerScriptService = game:GetService("ServerScriptService")
 local InsectData = require(ReplicatedStorage.shared.InsectData)
 local EvolutionTraits = require(ReplicatedStorage.shared.EvolutionTraits)
 local JumpProfiles = require(ReplicatedStorage.shared.JumpProfiles)
+local InsectForms = require(ReplicatedStorage.shared.InsectForms)
 local GameConstants = require(ServerScriptService.constant.GameConstants)
 local MovementService = require(ServerScriptService.services.MovementService)
 local InsectVisualService = require(ServerScriptService.services.InsectVisualService)
@@ -160,7 +161,7 @@ local function applyStats(player: Player, humanoid: Humanoid, speciesId: string,
 		-- Passif "Sprint ondulant" : vitesse de base augmentée (ex: Scolopendre).
 		local sprint = if table.find(species.Abilities, "SprintOndulant") then 1.3 else 1
 		MovementService.SetBaseWalkSpeed(player, species.WalkSpeed * sprint)
-		MovementService.SetBaseJumpPower(player, JumpProfiles.PowerFor(speciesId, "Adulte"))
+		MovementService.SetBaseJumpPower(player, JumpProfiles.PowerFor(speciesId, "Adulte") * InsectForms.StatsForSpecies(speciesId, InsectForms.IsTransformed(player)).Jump)
 		humanoid.MaxHealth = species.MaxHealth * levelHealthFactor(player)
 		humanoid.Health = humanoid.MaxHealth
 	end
@@ -176,12 +177,33 @@ function EvolutionDomain.ApplyStageStats(player: Player, character: Model, speci
 	character:ScaleTo(EvolutionDomain.GetStageScale(stage, (player:GetAttribute("Growth") :: number?) or 0) * EvolutionDomain.GetLevelScale(player))
 end
 
+-- Bonus de vitesse des traits, de la caste et de la forme homme-insecte (EvolutionTraits.Totals).
+local function applyEvolutionSpeed(player: Player)
+	local speedBonus = EvolutionTraits.Totals(player).Speed
+	if speedBonus ~= 0 then
+		MovementService.AddModifier(player, "Evolution", "Multiplier", 1 + speedBonus)
+	else
+		MovementService.RemoveModifier(player, "Evolution")
+	end
+end
+
 -- Point d'entrée UNIQUE pour changer de stade : attribut + stats + corps 3D. Sans le visuel, un
 -- joueur resterait un oeuf à l'écran pour toujours (ApplyVisual ne tournait qu'au spawn).
 -- Cède ~1 s pendant la transition d'échelle (appeler via task.spawn dans une boucle) ; `instant`
 -- = vrai pour un corps neuf (apparition, choix d'espèce) : pas de transition, pas d'attente.
 function EvolutionDomain.SetStage(player: Player, speciesId: string, stage: ServerTypes.StageType, instant: boolean?)
+	-- Tout changement de stade (mue, mutation, admin, menu d'apparition) annule la forme
+	-- homme-insecte : le corps reconstruit plus bas redevient un insecte, vie max et saut sont
+	-- recalculés par applyStats (la minuterie de retour de TransformService devient sans effet).
+	local wasTransformed = player:GetAttribute("Transformed") ~= nil
+	if wasTransformed then
+		player:SetAttribute("Transformed", nil)
+		player:SetAttribute("TransformEndsAt", nil)
+	end
 	player:SetAttribute("Stage", stage)
+	if wasTransformed then
+		applyEvolutionSpeed(player) -- retire le bonus de vitesse hybride
+	end
 	local character = player.Character
 	if not character then
 		return
@@ -219,19 +241,16 @@ function EvolutionDomain.SetStage(player: Player, speciesId: string, stage: Serv
 end
 
 -- Nouveau niveau : vitesse, vie (même proportion + petit soin) et taille, sans reconstruire le corps.
-function EvolutionDomain.ApplyLevel(player: Player)
+-- `heal` = fraction de vie max rendue (0.25 par défaut ; 0 = pourcentage de vie conservé exactement,
+-- utilisé par la transformation homme-insecte et le retour à la forme insecte).
+function EvolutionDomain.ApplyLevel(player: Player, heal: number?)
 	local level = EvolutionDomain.GetLevel(player)
 	if level > 1 then
 		MovementService.AddModifier(player, "Level", "Multiplier", 1 + LEVEL_SPEED_STEP * (level - 1))
 	else
 		MovementService.RemoveModifier(player, "Level")
 	end
-	local speedBonus = EvolutionTraits.Totals(player).Speed
-	if speedBonus ~= 0 then
-		MovementService.AddModifier(player, "Evolution", "Multiplier", 1 + speedBonus)
-	else
-		MovementService.RemoveModifier(player, "Evolution")
-	end
+	applyEvolutionSpeed(player)
 	local character = player.Character
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	if not character or not humanoid or humanoid.Health <= 0 then
@@ -242,7 +261,7 @@ function EvolutionDomain.ApplyLevel(player: Player)
 		local species = InsectData[(player:GetAttribute("Species") :: string?) or ""] or InsectData[GameConstants.DEFAULT_SPECIES]
 		local ratio = humanoid.Health / math.max(humanoid.MaxHealth, 1)
 		humanoid.MaxHealth = species.MaxHealth * levelHealthFactor(player)
-		humanoid.Health = math.min(humanoid.MaxHealth, humanoid.MaxHealth * (ratio + 0.25))
+		humanoid.Health = math.min(humanoid.MaxHealth, humanoid.MaxHealth * (ratio + (heal or 0.25)))
 	end
 	if type(stage) == "string" and character:FindFirstChild("InsectVisual") then
 		character:ScaleTo(EvolutionDomain.GetStageScale(stage :: any, (player:GetAttribute("Growth") :: number?) or 0) * EvolutionDomain.GetLevelScale(player))

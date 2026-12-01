@@ -16,6 +16,11 @@
 -- sautillement de l'oiseau, tétrapodes du crabe), balancement des queues, ondulation du poisson et
 -- de ses nageoires, claquements de pinces du crabe, yeux du caméléon pivotant chacun de leur côté,
 -- respiration (tête) et coups d'oeil.
+-- Naturel : pas en deux temps (APPUI long où la patte posée recule, puis RETOUR rapide patte
+-- levée) au lieu d'un balancier symétrique ; le CORPS suit la démarche (rebond à chaque appui,
+-- sautillement de l'oiseau, arc des bonds de l'écureuil, bercement du caméléon, roulis du crabe),
+-- s'incline dans les virages (l'oiseau en vol s'incline fort et pique / se cabre selon la pente)
+-- et la tête regarde dans le virage avant le corps.
 --
 -- Lissage de la Root (animaux de l'IA seulement) : le serveur pose le CFrame d'une Root ANCRÉE, que
 -- Roblox n'interpole pas -> l'animal avancerait par à-coups au rythme réseau (20-30 Hz). On mémorise
@@ -148,6 +153,9 @@ type Record = {
 	snapAt: number,
 	snapSide: number,
 	nextSnap: number,
+	lastLook: Vector3?,
+	turn: number, -- vitesse de lacet lissée (rad/s, + = vers la droite)
+	bodyOffset: CFrame, -- mouvement du corps (animaux de l'IA : appliqué sur la Root lissée)
 }
 
 local records: { [Instance]: Record } = {}
@@ -301,6 +309,19 @@ local function rebuild(rec: Record)
 	table.clear(scratchChildren)
 end
 
+-- Pas en deux temps : phase -> (balancement -1..1, levée 0..1). Pendant l'APPUI (DUTY de la
+-- période) la patte posée recule à vitesse constante ; pendant le RETOUR elle revient vite, levée.
+local DUTY = 0.62
+local function stride(phase: number): (number, number)
+	local p = (phase / TWO_PI) % 1
+	if p < DUTY then
+		return 1 - 2 * p / DUTY, 0
+	end
+	local q = (p - DUTY) / (1 - DUTY)
+	local eased = q * q * (3 - 2 * q) -- départ et arrivée en douceur
+	return -1 + 2 * eased, math.sin(q * math.pi)
+end
+
 local function animate(rec: Record, root: BasePart, now: number)
 	local elapsed = now - rec.last
 	rec.last = now
@@ -308,8 +329,10 @@ local function animate(rec: Record, root: BasePart, now: number)
 	local t = now + rec.seed
 	local species = rec.species
 
-	-- Vitesse mesurée sur la Root (3D : grimper un tronc ou nager compte comme avancer).
-	local position = root.Position
+	-- Vitesse mesurée sur la Root (3D : grimper un tronc ou nager compte comme avancer). Root lissée :
+	-- on mesure la position cible, pas la Root qui porte le rebond du corps.
+	local visual = rec.visual
+	local position = if rec.smooth and visual then visual.Position else root.Position
 	local lastPos = rec.lastPos
 	rec.lastPos = position
 	if lastPos and elapsed > 0 and elapsed < 0.5 then
@@ -323,6 +346,18 @@ local function animate(rec: Record, root: BasePart, now: number)
 		end
 	end
 	local speed, climb = rec.speed, rec.climb
+
+	-- Vitesse de virage (lacet) : inclinaison dans les virages, tête qui regarde où l'on tourne.
+	local lookNow = if rec.smooth and visual then visual.LookVector else root.CFrame.LookVector
+	local flatLook = Vector3.new(lookNow.X, 0, lookNow.Z)
+	local lastLook = rec.lastLook
+	if lastLook and flatLook.Magnitude > 0.1 and elapsed > 0 and elapsed < 0.5 then
+		local cross = lastLook:Cross(flatLook.Unit).Y
+		local yawRate = math.asin(math.clamp(cross, -1, 1)) / elapsed
+		rec.turn += (math.clamp(-yawRate, -4, 4) - rec.turn) * math.min(1, dt * 4)
+	end
+	rec.lastLook = if flatLook.Magnitude > 0.1 then flatLook.Unit else lastLook
+	local turn = rec.turn
 
 	local alpha = math.min(1, dt * 6)
 	-- Oiseau : au-delà d'une marche rapide, il vole (perché / picorant = immobile). Animal joué :
@@ -359,7 +394,8 @@ local function animate(rec: Record, root: BasePart, now: number)
 		end
 		rec.headYaw += (rec.headTarget - rec.headYaw) * math.min(1, dt * rec.headSnap)
 	end
-	local headYaw = rec.headYaw
+	-- La tête anticipe le virage (regarde où va l'animal avant que le corps ne tourne).
+	local headYaw = rec.headYaw - math.clamp(turn * 0.18, -0.5, 0.5) * (1 - air * 0.5)
 
 	-- Caméléon : chaque oeil vise sa propre cible (saccades indépendantes).
 	if species == S_CHAMELEON then
@@ -411,6 +447,40 @@ local function animate(rec: Record, root: BasePart, now: number)
 		end
 	end
 
+	-- Mouvement du CORPS (appliqué sur la Root lissée des animaux de l'IA) : rebond, arc, bercement,
+	-- inclinaison dans les virages, cabré / piqué en vol.
+	if rec.smooth then
+		local lift, pitch, roll, surge = 0, 0, 0, 0
+		local groundMove = move * (1 - air)
+		if species == S_BIRD then
+			-- Sautillement pieds joints au sol ; en vol : roulis fort dans les virages, assiette selon la pente.
+			lift = math.abs(math.sin(gait)) * 1.4 * groundMove
+			roll = turn * 0.22 * air
+			pitch = math.clamp(math.atan2(climb, math.max(speed, 4)), -0.6, 0.6) * air
+		elseif species == S_SQUIRREL then
+			-- Bond en arc : le corps monte, nez en haut à l'impulsion, nez en bas à la réception.
+			lift = math.max(0, math.sin(gait)) * 1.8 * groundMove
+			pitch = 0.16 * math.cos(gait) * groundMove
+			roll = turn * 0.06
+		elseif species == S_CHAMELEON then
+			-- Bercement d'avant en arrière (imite une feuille dans le vent) en marchant lentement.
+			surge = math.sin(t * 2.2) * 0.35 * groundMove
+			lift = math.abs(math.sin(gait)) * 0.15 * groundMove
+		elseif species == S_CRAB then
+			lift = math.abs(math.sin(gait * 2)) * 0.25 * groundMove
+			roll = math.sin(gait) * 0.04 * groundMove + turn * 0.04
+		elseif species == S_FISH then
+			-- Le poisson s'incline dans ses virages et se cabre pour monter.
+			roll = turn * 0.12
+			pitch = math.clamp(math.atan2(climb, math.max(speed, 3)), -0.5, 0.5)
+		else
+			lift = math.abs(math.sin(gait)) * 0.3 * groundMove
+			roll = turn * 0.05
+		end
+		local target = CFrame.new(0, lift, -surge) * CFrame.Angles(pitch, 0, math.clamp(roll, -0.6, 0.6))
+		rec.bodyOffset = rec.bodyOffset:Lerp(target, math.min(1, dt * 10))
+	end
+
 	-- Poisson : vague du corps (queue, tête en contre-phase, nageoires impaires en retard).
 	local tailAmp = 0.18 + 0.3 * math.min(1, speed / 12)
 	local wave = math.sin(gait)
@@ -441,8 +511,9 @@ local function animate(rec: Record, root: BasePart, now: number)
 			else
 				legPhase = gait + (if side > 0 then math.pi else 0) + (if index == 2 then math.pi else 0)
 			end
-			-- Levée de la patte (0..1) : le genou se plie pendant qu'elle avance.
-			local lift = math.max(0, math.cos(legPhase)) * move
+			-- Levée de la patte (0..1) : le genou se plie seulement pendant le retour rapide.
+			local legSwing, legLift = stride(legPhase)
+			local lift = (if species == S_BIRD then math.max(0, math.cos(legPhase)) else legLift) * move
 			if kind == K_KNEE then
 				if species == S_CRAB then
 					-- Pointe qui se relève vers l'extérieur pendant le pas, qui s'enfonce en appui.
@@ -458,21 +529,18 @@ local function animate(rec: Record, root: BasePart, now: number)
 				end
 			elseif kind == K_LEG then
 				if species == S_CRAB then
-					-- Tétrapodes alternés ; patte vers l'extérieur : balayage Y, levée Z.
-					local phase = gait + (if (index + (if side > 0 then 1 else 0)) % 2 == 0 then 0 else math.pi)
-					rot = CFrame.Angles(0, side * 0.3 * math.sin(phase) * move, side * (0.3 * math.max(0, math.cos(phase)) * move + 0.02 * breath))
+					-- Tétrapodes alternés ; patte vers l'extérieur : balayage Y en appui, levée Z au retour.
+					rot = CFrame.Angles(0, side * 0.3 * legSwing * move, side * (0.3 * lift + 0.02 * breath))
 				elseif species == S_BIRD then
 					-- Sautille pieds joints au sol ; en vol, pattes repliées vers l'arrière.
 					local hop = 0.35 * math.sin(gait) * move
 					rot = CFrame.Angles(hop - 0.9 * air, 0, side * 0.1 * air)
 				elseif species == S_SQUIRREL then
-					-- Bonds : avant puis arrière, les deux côtés ensemble.
-					local phase = gait + (if index == 2 then math.pi else 0)
-					rot = CFrame.Angles(0.55 * math.sin(phase) * move, 0, side * 0.12 * math.max(0, math.cos(phase)) * move)
+					-- Bonds : avant puis arrière, les deux côtés ensemble ; grande extension.
+					rot = CFrame.Angles(0.6 * legSwing * move, 0, side * 0.12 * lift)
 				else
-					-- Diagonale (caméléon) : avant-gauche avec arrière-droite.
-					local phase = gait + (if side > 0 then math.pi else 0) + (if index == 2 then math.pi else 0)
-					rot = CFrame.Angles(0.35 * math.sin(phase) * move, 0, side * 0.2 * math.max(0, math.cos(phase)) * move)
+					-- Diagonale (caméléon) : avant-gauche avec arrière-droite ; pas lents et prudents.
+					rot = CFrame.Angles(0.35 * legSwing * move, 0, side * 0.22 * lift)
 				end
 			elseif kind == K_WING then
 				-- Déploiement (Y, vers l'extérieur) appliqué AVANT le battement (Z) ; replié au perchoir.
@@ -582,8 +650,10 @@ local function smoothRoot(rec: Record, root: BasePart, now: number)
 		end
 	end
 	rec.visual = visual
-	if visual ~= current then
-		root.CFrame = visual
+	-- Corps : rebond / inclinaison de la démarche par-dessus la position lissée (purement local).
+	local shown = visual * rec.bodyOffset
+	if shown ~= current then
+		root.CFrame = shown
 		rec.written = root.CFrame -- relu : valeur stockée exacte
 	else
 		rec.written = current
@@ -664,6 +734,9 @@ local function track(instance: Instance)
 		snapAt = -10,
 		snapSide = 1,
 		nextSnap = os.clock() + math.random() * 3,
+		lastLook = nil,
+		turn = 0,
+		bodyOffset = CFrame.identity,
 	}
 	records[instance] = rec
 	-- Les parts et leurs Welds arrivent par vagues à la réplication (et au streaming).

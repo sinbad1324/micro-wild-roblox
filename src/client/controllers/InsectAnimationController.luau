@@ -1466,7 +1466,8 @@ function InsectAnimationController.Start()
 	-- AbilityCast n'est envoyé qu'au joueur qui mord : il anime l'insecte local (même dans le vide).
 	task.spawn(function()
 		Remotes.Get("AbilityCast").OnClientEvent:Connect(function(_slot: unknown, primitive: unknown)
-			if primitive == "Bite" or primitive == "Lunge" then
+			-- "Shoot" / "Slam" / "Spin" : indices Anim des attaques data-driven (AbilityCatalog), même geste.
+			if primitive == "Bite" or primitive == "Lunge" or primitive == "Shoot" or primitive == "Slam" or primitive == "Spin" then
 				local rec = records[Players.LocalPlayer]
 				if rec then
 					rec.biteAt = os.clock()

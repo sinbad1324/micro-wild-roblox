@@ -38,6 +38,7 @@ local function resetToEgg(player: Player)
 	player:SetAttribute("IsGrabbed", false)
 	player:SetAttribute("CarriedFood", nil)
 	player:SetAttribute("CarriedFoodType", nil)
+	player:SetAttribute("CarriedSince", nil) -- coupe les minuteries de pourrissement de la vie précédente
 	player:SetAttribute("LifeToken", ((player:GetAttribute("LifeToken") :: number?) or 0) + 1)
 	ProgressionService.ResetExperience(player) -- chaque vie repart du niveau 1
 end

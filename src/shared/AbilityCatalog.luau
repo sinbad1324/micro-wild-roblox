@@ -35,6 +35,22 @@ export type AbilityDefinition = {
 	StatusDuration: number?,
 	StatusMagnitude: number?, -- 0..1, ex: 0.8 = ralentit de 80%
 	Description: string,
+	-- Champs optionnels (attaques des formes insecte / homme-insecte, voir InsectForms) :
+	Name: string?, -- nom affiché (sinon l'identifiant)
+	Cone: number?, -- demi-angle du cône de la hitbox en degrés (180 = tout autour ; sinon défaut de la primitive)
+	-- Poussée à l'impact. Sur un LeftClick : poussée du coup final du combo. Sur un Grab : la proie
+	-- est projetée au relâchement.
+	Knockback: number?,
+	Anim: string?, -- repère d'animation procédurale envoyé dans AbilityCast ("Bite", "Slam", "Spin"...)
+	Color: Color3?, -- teinte des VFX (sinon ABILITY_COLORS de CombatService)
+}
+
+export type AbilityExtras = {
+	Name: string?,
+	Cone: number?,
+	Knockback: number?,
+	Anim: string?,
+	Color: Color3?,
 }
 
 local function Def(
@@ -62,6 +78,18 @@ local function Def(
 		Description = description,
 	}
 end
+
+-- Ajoute les champs optionnels (nom, cône, poussée, animation, couleur) à une définition.
+local function With(def: AbilityDefinition, extra: AbilityExtras): AbilityDefinition
+	def.Name = extra.Name
+	def.Cone = extra.Cone
+	def.Knockback = extra.Knockback
+	def.Anim = extra.Anim
+	def.Color = extra.Color
+	return def
+end
+
+local rgb = Color3.fromRGB
 
 local AbilityCatalog: { [string]: AbilityDefinition } = {
 	-- ==========================================
@@ -185,9 +213,145 @@ local AbilityCatalog: { [string]: AbilityDefinition } = {
 	SaisieGeante = Def("Grab", "Passive", 0, 0, 0, 0, "Prise surpuissante, difficile à briser en QTE."),
 
 	-- ==========================================
+	-- D. FORMES INSECTE / HOMME-INSECTE (voir shared/InsectForms)
+	-- IF_<Espèce|Rôle>_* = forme insecte, HI_<Espèce|Rôle>_* = forme homme-insecte (plus puissante).
+	-- Un LeftClick à Power = 0 garde les dégâts de morsure de l'espèce et n'ajoute que statut / poussée
+	-- (sa poussée = celle du coup final du combo). Primitives génériques uniquement (pas d'Utility).
+	-- ==========================================
+
+	-- Rôle Tank (lent, encaisse, repousse)
+	IF_Tank_Ecrasement = With(Def("StatusBite", "LeftClick", 1.6, 0, 0, 0, "Morsure écrasante : le coup final repousse fort.", "Slow", 1, 0.2), { Name = "Écrasement", Knockback = 40, Anim = "Bite", Color = rgb(200, 160, 90) }),
+	IF_Tank_CoupDeBouclier = With(Def("ConeBurst", "E", 9, 16, 9, 0, "Coup de carapace : étourdit et repousse devant soi.", "Stun", 0.8, 1), { Name = "Coup de bouclier", Cone = 60, Knockback = 35, Anim = "Slam", Color = rgb(200, 160, 90) }),
+	IF_Tank_Bousculade = With(Def("LungeCharge", "R", 9, 20, 12, 0, "Charge lourde qui renverse la cible."), { Name = "Bousculade", Cone = 50, Knockback = 60, Color = rgb(200, 160, 90) }),
+	IF_Tank_Pietinement = With(Def("ConeBurst", "F", 11, 14, 8, 0, "Piétine le sol : ralentit tout autour.", "Slow", 2, 0.4), { Name = "Piétinement", Cone = 180, Knockback = 20, Anim = "Slam", Color = rgb(170, 130, 80) }),
+	HI_Tank_Marteau = With(Def("StatusBite", "LeftClick", 1.4, 0, 0, 0, "Poings-marteaux : le coup final projette la cible.", "Slow", 1, 0.3), { Name = "Poings-marteaux", Knockback = 60, Anim = "Bite", Color = rgb(220, 170, 90) }),
+	HI_Tank_Seisme = With(Def("ConeBurst", "E", 10, 30, 14, 0, "Frappe le sol des deux poings : onde de choc qui étourdit.", "Stun", 1.2, 1), { Name = "Séisme", Cone = 120, Knockback = 50, Anim = "Slam", Color = rgb(220, 170, 90) }),
+	HI_Tank_Belier = With(Def("LungeCharge", "R", 9, 36, 18, 0, "Charge-bélier dévastatrice.", "Stun", 0.8, 1), { Name = "Bélier", Cone = 55, Knockback = 85, Color = rgb(220, 170, 90) }),
+	HI_Tank_Etau = With(Def("Grab", "F", 10, 28, 8, 0, "Saisit la cible à bras-le-corps puis la projette."), { Name = "Étau", Knockback = 70, Color = rgb(220, 170, 90) }),
+
+	-- Rôle Assassin (frappe vite, saignement, fragile)
+	IF_Assassin_Entaille = With(Def("StatusBite", "LeftClick", 1.2, 0, 0, 0, "Morsure tranchante : fait saigner.", "Bleed", 2, 0.2), { Name = "Entaille", Anim = "Bite", Color = rgb(220, 40, 60) }),
+	IF_Assassin_FrappeEclair = With(Def("LungeCharge", "E", 6, 22, 14, 0, "Ruée éclair sur la proie."), { Name = "Frappe éclair", Cone = 40, Knockback = 30, Color = rgb(220, 40, 60) }),
+	IF_Assassin_Embuscade = With(Def("Leap", "R", 8, 24, 18, 0, "Bondit depuis l'ombre et sonne la proie.", "Stun", 0.6, 1), { Name = "Embuscade", Cone = 45, Color = rgb(220, 40, 60) }),
+	IF_Assassin_CoupBas = With(Def("StatusBite", "F", 8, 18, 5, 0, "Frappe aux pattes : ralentit fortement.", "Slow", 2, 0.5), { Name = "Coup bas", Anim = "Bite", Color = rgb(220, 40, 60) }),
+	HI_Assassin_Lacerer = With(Def("StatusBite", "LeftClick", 1.0, 0, 0, 0, "Lames de chitine : saignement profond.", "Bleed", 3, 0.3), { Name = "Lacérer", Knockback = 45, Anim = "Bite", Color = rgb(240, 30, 60) }),
+	HI_Assassin_Execution = With(Def("LungeCharge", "E", 7, 40, 20, 0, "Traverse la cible d'un trait : saignement.", "Bleed", 3, 0.4), { Name = "Exécution", Cone = 45, Knockback = 40, Color = rgb(240, 30, 60) }),
+	HI_Assassin_Ombre = With(Def("Leap", "R", 9, 38, 26, 0, "Bond d'ombre : étourdit à l'atterrissage.", "Stun", 1, 1), { Name = "Bond d'ombre", Cone = 55, Knockback = 30, Color = rgb(240, 30, 60) }),
+	HI_Assassin_Eventail = With(Def("ConeBurst", "F", 9, 26, 9, 0, "Éventail de lames autour de soi.", "Bleed", 3, 0.3), { Name = "Éventail de lames", Cone = 100, Knockback = 30, Anim = "Spin", Color = rgb(240, 30, 60) }),
+
+	-- Rôle Rapide (vitesse, harcèlement, endurance)
+	IF_Rapide_Morsure = With(Def("StatusBite", "LeftClick", 1.0, 0, 0, 0, "Morsures en rafale."), { Name = "Morsure vive", Anim = "Bite", Color = rgb(255, 200, 60) }),
+	IF_Rapide_Ruee = With(Def("LungeCharge", "E", 5, 16, 16, 0, "Ruée rapide vers l'avant."), { Name = "Ruée", Cone = 45, Knockback = 30, Color = rgb(255, 200, 60) }),
+	IF_Rapide_Bond = With(Def("Leap", "R", 6, 14, 16, 0, "Bond agile sur une proie."), { Name = "Bond vif", Cone = 50, Color = rgb(255, 200, 60) }),
+	IF_Rapide_Harcelement = With(Def("StatusBite", "F", 6, 14, 4, 0, "Morsure de harcèlement : fait saigner.", "Bleed", 2, 0.2), { Name = "Harcèlement", Anim = "Bite", Color = rgb(255, 200, 60) }),
+	HI_Rapide_Rafale = With(Def("StatusBite", "LeftClick", 0.9, 0, 0, 0, "Enchaînement de coups ultra-rapides."), { Name = "Rafale", Knockback = 45, Anim = "Bite", Color = rgb(255, 210, 70) }),
+	HI_Rapide_Eclair = With(Def("LungeCharge", "E", 5, 28, 24, 0, "Ruée foudroyante qui renverse."), { Name = "Éclair", Cone = 50, Knockback = 45, Color = rgb(255, 210, 70) }),
+	HI_Rapide_Tourbillon = With(Def("ConeBurst", "R", 8, 22, 10, 0, "Tourbillon de coups autour de soi."), { Name = "Tourbillon", Cone = 180, Knockback = 35, Anim = "Spin", Color = rgb(255, 210, 70) }),
+	HI_Rapide_BondFurieux = With(Def("Leap", "F", 7, 28, 24, 0, "Bond furieux qui sonne la cible.", "Stun", 0.6, 1), { Name = "Bond furieux", Cone = 55, Knockback = 30, Color = rgb(255, 210, 70) }),
+
+	-- Rôle Volant (mobilité, piqués, bourrasques)
+	IF_Volant_Piqure = With(Def("StatusBite", "LeftClick", 1.2, 0, 0, 0, "Piqûre légère : un peu de venin.", "Poison", 2, 0.15), { Name = "Piqûre", Anim = "Bite", Color = rgb(170, 220, 255) }),
+	IF_Volant_Pique = With(Def("LungeCharge", "E", 6, 20, 18, 0, "Attaque en piqué."), { Name = "Piqué", Cone = 45, Knockback = 35, Color = rgb(170, 220, 255) }),
+	IF_Volant_Bourrasque = With(Def("ConeBurst", "R", 9, 10, 12, 0, "Bourrasque d'ailes qui repousse."), { Name = "Bourrasque", Cone = 55, Knockback = 40, Anim = "Spin", Color = rgb(170, 220, 255) }),
+	IF_Volant_Plongeon = With(Def("Leap", "F", 8, 22, 20, 0, "Plonge sur une proie depuis les airs.", "Stun", 0.5, 1), { Name = "Plongeon", Cone = 50, Color = rgb(170, 220, 255) }),
+	HI_Volant_Aiguillon = With(Def("StatusBite", "LeftClick", 1.0, 0, 0, 0, "Aiguillons des avant-bras : venin.", "Poison", 3, 0.25), { Name = "Aiguillons", Knockback = 45, Anim = "Bite", Color = rgb(150, 210, 255) }),
+	HI_Volant_PiqueFoudroyant = With(Def("LungeCharge", "E", 6, 34, 26, 0, "Piqué foudroyant ailes repliées."), { Name = "Piqué foudroyant", Cone = 50, Knockback = 55, Color = rgb(150, 210, 255) }),
+	HI_Volant_Cyclone = With(Def("ConeBurst", "R", 10, 20, 18, 0, "Cyclone d'ailes : repousse et étourdit.", "Stun", 0.8, 1), { Name = "Cyclone", Cone = 90, Knockback = 55, Anim = "Spin", Color = rgb(150, 210, 255) }),
+	HI_Volant_ChuteLibre = With(Def("Leap", "F", 8, 38, 28, 0, "Chute libre sur la cible : choc étourdissant.", "Stun", 1, 1), { Name = "Chute libre", Cone = 55, Knockback = 40, Color = rgb(150, 210, 255) }),
+
+	-- Rôle Tisseur (portée, contrôle)
+	IF_Tisseur_Crochets = With(Def("StatusBite", "LeftClick", 1.4, 0, 0, 0, "Crochets venimeux.", "Poison", 3, 0.2), { Name = "Crochets", Anim = "Bite", Color = rgb(235, 235, 245) }),
+	IF_Tisseur_JetDeSoie = With(Def("Projectile", "E", 6, 10, 30, 0, "Jet de soie collante.", "Glue", 2, 0.5), { Name = "Jet de soie", Anim = "Shoot", Color = rgb(235, 235, 245) }),
+	IF_Tisseur_Filet = With(Def("ConeBurst", "R", 10, 8, 12, 0, "Projette un filet : ralentit devant soi.", "Slow", 3, 0.5), { Name = "Filet", Cone = 45, Knockback = 0, Anim = "Shoot", Color = rgb(235, 235, 245) }),
+	IF_Tisseur_Ligoter = With(Def("Grab", "F", 9, 10, 6, 0, "Ligote une proie plus petite."), { Name = "Ligoter", Color = rgb(235, 235, 245) }),
+	HI_Tisseur_Venin = With(Def("StatusBite", "LeftClick", 1.2, 0, 0, 0, "Crochets-lames : venin puissant.", "Poison", 4, 0.35), { Name = "Crochets-lames", Knockback = 45, Anim = "Bite", Color = rgb(200, 240, 200) }),
+	HI_Tisseur_SalveDeSoie = With(Def("Projectile", "E", 6, 20, 40, 0, "Salve de soie lourde : englue.", "Glue", 3, 0.7), { Name = "Salve de soie", Knockback = 25, Anim = "Shoot", Color = rgb(245, 245, 255) }),
+	HI_Tisseur_Cocon = With(Def("ConeBurst", "R", 12, 14, 16, 0, "Enveloppe la zone de soie : étourdit.", "Stun", 1.5, 1), { Name = "Cocon", Cone = 70, Knockback = 0, Anim = "Shoot", Color = rgb(245, 245, 255) }),
+	HI_Tisseur_Etreinte = With(Def("Grab", "F", 9, 22, 9, 0, "Enserre la proie dans quatre bras : venin.", "Poison", 4, 0.4), { Name = "Étreinte de soie", Color = rgb(245, 245, 255) }),
+
+	-- Rôle Aquatique (eau, remous, prises)
+	IF_Aquatique_Happer = With(Def("StatusBite", "LeftClick", 1.3, 0, 0, 0, "Happe la proie : la ralentit.", "Slow", 1, 0.25), { Name = "Happer", Anim = "Bite", Color = rgb(80, 170, 255) }),
+	IF_Aquatique_JetDEau = With(Def("Projectile", "E", 6, 14, 26, 0, "Jet d'eau sous pression."), { Name = "Jet d'eau", Knockback = 25, Anim = "Shoot", Color = rgb(80, 170, 255) }),
+	IF_Aquatique_Remous = With(Def("ConeBurst", "R", 9, 12, 12, 0, "Remous qui ralentit devant soi.", "Slow", 2, 0.4), { Name = "Remous", Cone = 70, Knockback = 20, Anim = "Spin", Color = rgb(80, 170, 255) }),
+	IF_Aquatique_Saisie = With(Def("Grab", "F", 9, 12, 6, 0, "Saisit une proie plus petite."), { Name = "Saisie", Color = rgb(80, 170, 255) }),
+	HI_Aquatique_Broyeur = With(Def("StatusBite", "LeftClick", 1.1, 0, 0, 0, "Mâchoires broyeuses : saignement.", "Bleed", 3, 0.3), { Name = "Broyeur", Knockback = 45, Anim = "Bite", Color = rgb(60, 150, 255) }),
+	HI_Aquatique_Torrent = With(Def("Projectile", "E", 6, 26, 34, 0, "Torrent qui renverse et ralentit.", "Slow", 2, 0.4), { Name = "Torrent", Knockback = 45, Anim = "Shoot", Color = rgb(60, 150, 255) }),
+	HI_Aquatique_Maelstrom = With(Def("ConeBurst", "R", 10, 22, 16, 0, "Maelström tout autour de soi.", "Slow", 3, 0.5), { Name = "Maelström", Cone = 120, Knockback = 30, Anim = "Spin", Color = rgb(60, 150, 255) }),
+	HI_Aquatique_Etau = With(Def("Grab", "F", 9, 24, 8, 0, "Étau des pattes ravisseuses, puis projection."), { Name = "Étau abyssal", Knockback = 70, Color = rgb(60, 150, 255) }),
+
+	-- Fourmi Rousse (Rapide) : la forme insecte complète Jet d'acide (E) et Phéromones (R).
+	IF_FourmiRousse_MorsureAcide = With(Def("StatusBite", "LeftClick", 1.1, 0, 0, 0, "Morsure imprégnée d'acide formique.", "Poison", 2, 0.15), { Name = "Morsure acide", Anim = "Bite", Color = rgb(230, 220, 60) }),
+	IF_FourmiRousse_Mandibules = With(Def("StatusBite", "F", 7, 18, 4, 0, "Mandibules tranchantes : saignement.", "Bleed", 3, 0.3), { Name = "Mandibules", Anim = "Bite", Color = rgb(230, 220, 60) }),
+	HI_FourmiRousse_PoingsAcides = With(Def("StatusBite", "LeftClick", 1.0, 0, 0, 0, "Poings ruisselants d'acide.", "Poison", 3, 0.3), { Name = "Poings acides", Knockback = 50, Anim = "Bite", Color = rgb(230, 220, 60) }),
+	HI_FourmiRousse_Geyser = With(Def("ConeBurst", "E", 8, 30, 14, 0, "Geyser d'acide formique en cône.", "Poison", 4, 0.4), { Name = "Geyser formique", Cone = 50, Knockback = 30, Anim = "Shoot", Color = rgb(230, 220, 60) }),
+	HI_FourmiRousse_Legion = With(Def("LungeCharge", "R", 9, 32, 22, 0, "Charge de la légion : renverse tout."), { Name = "Charge de la légion", Cone = 55, Knockback = 60, Color = rgb(200, 80, 40) }),
+	HI_FourmiRousse_Broyeuses = With(Def("StatusBite", "F", 7, 34, 6, 0, "Mandibules géantes : saignement profond.", "Bleed", 4, 0.4), { Name = "Mandibules broyeuses", Knockback = 35, Anim = "Bite", Color = rgb(200, 80, 40) }),
+
+	-- Scarabée Hercule (Tank) : la forme insecte complète Charge de corne (E).
+	IF_ScarabeeHercule_CoupDeCorne = With(Def("StatusBite", "LeftClick", 1.6, 0, 0, 0, "Coup de corne : le coup final projette loin."), { Name = "Coup de corne", Knockback = 50, Anim = "Bite", Color = rgb(255, 190, 60) }),
+	IF_ScarabeeHercule_Soulevement = With(Def("ConeBurst", "R", 10, 18, 8, 0, "Soulève la cible sur la corne : étourdit.", "Stun", 1, 1), { Name = "Soulèvement", Cone = 50, Knockback = 45, Anim = "Slam", Color = rgb(255, 190, 60) }),
+	IF_ScarabeeHercule_Etau = With(Def("Grab", "F", 10, 14, 6, 0, "Coince la proie entre corne et thorax."), { Name = "Étau de corne", Color = rgb(255, 190, 60) }),
+	HI_ScarabeeHercule_PoingsTitan = With(Def("StatusBite", "LeftClick", 1.4, 0, 0, 0, "Poings de titan : le coup final projette très loin.", "Slow", 1, 0.3), { Name = "Poings de titan", Knockback = 75, Anim = "Bite", Color = rgb(255, 200, 70) }),
+	HI_ScarabeeHercule_ChargeTitan = With(Def("LungeCharge", "E", 8, 55, 22, 0, "Charge de titan corne en avant : étourdit.", "Stun", 1, 1), { Name = "Charge du titan", Cone = 55, Knockback = 95, Color = rgb(255, 200, 70) }),
+	HI_ScarabeeHercule_Seisme = With(Def("ConeBurst", "R", 11, 36, 16, 0, "Fracasse le sol : onde de choc.", "Stun", 1.4, 1), { Name = "Fracas d'Hercule", Cone = 140, Knockback = 50, Anim = "Slam", Color = rgb(255, 200, 70) }),
+	HI_ScarabeeHercule_Projection = With(Def("Grab", "F", 10, 30, 8, 0, "Soulève la cible au-dessus de sa tête puis la projette."), { Name = "Projection d'Hercule", Knockback = 80, Color = rgb(255, 200, 70) }),
+
+	-- Mante Religieuse (Assassin) : la forme insecte complète Camouflage (E) et Pattes ravisseuses (F).
+	IF_ManteReligieuse_Fauchage = With(Def("StatusBite", "LeftClick", 1.2, 0, 0, 0, "Fauche avec les pattes ravisseuses : saignement.", "Bleed", 2, 0.25), { Name = "Fauchage", Anim = "Bite", Color = rgb(140, 230, 90) }),
+	IF_ManteReligieuse_Frappe = With(Def("StatusBite", "R", 6, 26, 7, 0, "Frappe ravisseuse foudroyante : sonne la proie.", "Stun", 0.5, 1), { Name = "Frappe ravisseuse", Cone = 40, Anim = "Bite", Color = rgb(140, 230, 90) }),
+	HI_ManteReligieuse_Faux = With(Def("StatusBite", "LeftClick", 0.9, 0, 0, 0, "Faux jumelles : saignement profond.", "Bleed", 4, 0.35), { Name = "Faux jumelles", Knockback = 45, Anim = "Bite", Color = rgb(150, 240, 100) }),
+	HI_ManteReligieuse_Guillotine = With(Def("LungeCharge", "E", 7, 48, 20, 0, "Guillotine : traverse la cible.", "Bleed", 4, 0.4), { Name = "Guillotine", Cone = 45, Knockback = 40, Color = rgb(150, 240, 100) }),
+	HI_ManteReligieuse_DanseDesLames = With(Def("ConeBurst", "R", 9, 32, 10, 0, "Danse des lames tout autour de soi.", "Bleed", 3, 0.35), { Name = "Danse des lames", Cone = 180, Knockback = 35, Anim = "Spin", Color = rgb(150, 240, 100) }),
+	HI_ManteReligieuse_Etreinte = With(Def("Grab", "F", 9, 30, 9, 0, "Étreinte mortelle des pattes ravisseuses.", "Bleed", 4, 0.3), { Name = "Étreinte mortelle", Color = rgb(150, 240, 100) }),
+
+	-- Guêpe Émeraude (Assassin) : dard rapide / essaim / contrôle mental (R) / dash piqué.
+	IF_GuepeEmeraude_DardRapide = With(Def("StatusBite", "LeftClick", 0.9, 0, 0, 0, "Dard rapide : un peu de venin.", "Poison", 2, 0.15), { Name = "Dard rapide", Anim = "Bite", Color = rgb(40, 220, 160) }),
+	IF_GuepeEmeraude_Essaim = With(Def("ConeBurst", "E", 9, 12, 12, 0, "Appelle un essaim piquant devant soi.", "Poison", 3, 0.3), { Name = "Essaim", Cone = 50, Knockback = 10, Anim = "Spin", Color = rgb(40, 220, 160) }),
+	IF_GuepeEmeraude_DashPique = With(Def("LungeCharge", "F", 6, 22, 18, 0, "Dash piqué, dard en avant."), { Name = "Dash piqué", Cone = 40, Knockback = 35, Color = rgb(40, 220, 160) }),
+	HI_GuepeEmeraude_LamesDards = With(Def("StatusBite", "LeftClick", 0.85, 0, 0, 0, "Lames-dards des avant-bras : venin.", "Poison", 3, 0.3), { Name = "Lames-dards", Knockback = 45, Anim = "Bite", Color = rgb(30, 240, 170) }),
+	HI_GuepeEmeraude_TempeteDAiles = With(Def("ConeBurst", "E", 10, 26, 16, 0, "Tempête d'ailes : repousse et étourdit.", "Stun", 0.8, 1), { Name = "Tempête d'ailes", Cone = 120, Knockback = 55, Anim = "Spin", Color = rgb(30, 240, 170) }),
+	HI_GuepeEmeraude_Plongeon = With(Def("Leap", "R", 8, 42, 28, 0, "Plongeon émeraude, dard en avant : étourdit.", "Stun", 1, 1), { Name = "Plongeon émeraude", Cone = 55, Knockback = 40, Color = rgb(30, 240, 170) }),
+	HI_GuepeEmeraude_DardNeuro = With(Def("StatusBite", "F", 14, 30, 6, 0, "Dard neurotoxique : inverse les contrôles de la cible.", "InvertControls", 4, 1), { Name = "Dard neurotoxique", Anim = "Bite", Color = rgb(200, 30, 40) }),
+
+	-- Veuve Noire (Tisseur) : forme insecte déjà complète (toile, tir, morsure, fil).
+	HI_VeuveNoire_CrochetsMortels = With(Def("StatusBite", "LeftClick", 1.1, 0, 0, 0, "Crochets mortels : venin foudroyant.", "Poison", 6, 0.45), { Name = "Crochets mortels", Knockback = 45, Anim = "Bite", Color = rgb(200, 20, 40) }),
+	HI_VeuveNoire_SalveVenin = With(Def("Projectile", "E", 6, 24, 40, 0, "Crache une salve de venin.", "Poison", 5, 0.45), { Name = "Salve de venin", Knockback = 20, Anim = "Shoot", Color = rgb(200, 20, 40) }),
+	HI_VeuveNoire_FiletGeant = With(Def("ConeBurst", "R", 11, 16, 18, 0, "Filet géant : englue tout devant soi.", "Glue", 3, 0.8), { Name = "Filet géant", Cone = 80, Knockback = 0, Anim = "Shoot", Color = rgb(240, 240, 250) }),
+	HI_VeuveNoire_BaiserMortel = With(Def("Grab", "F", 10, 28, 9, 0, "Enlace la proie et la mord : venin.", "Poison", 5, 0.5), { Name = "Baiser de la veuve", Color = rgb(200, 20, 40) }),
+
+	-- Papillon Monarque (Volant fragile) : la forme insecte complète Courant ascendant (R).
+	IF_PapillonMonarque_Trompe = With(Def("StatusBite", "LeftClick", 1.3, 0, 0, 0, "Coup de trompe toxique.", "Poison", 2, 0.15), { Name = "Trompe", Anim = "Bite", Color = rgb(255, 140, 30) }),
+	IF_PapillonMonarque_Ecailles = With(Def("ConeBurst", "E", 9, 8, 12, 0, "Poudre d'écailles : aveugle devant soi.", "Blind", 2, 1), { Name = "Poudre d'écailles", Cone = 60, Knockback = 10, Anim = "Spin", Color = rgb(255, 170, 60) }),
+	IF_PapillonMonarque_Battement = With(Def("ConeBurst", "F", 8, 6, 10, 0, "Grand battement d'ailes qui repousse."), { Name = "Battement d'ailes", Cone = 70, Knockback = 45, Anim = "Spin", Color = rgb(255, 140, 30) }),
+	HI_PapillonMonarque_PaumesToxiques = With(Def("StatusBite", "LeftClick", 1.1, 0, 0, 0, "Paumes couvertes d'écailles toxiques.", "Poison", 3, 0.3), { Name = "Paumes toxiques", Knockback = 45, Anim = "Bite", Color = rgb(255, 140, 30) }),
+	HI_PapillonMonarque_Tornade = With(Def("ConeBurst", "E", 10, 22, 18, 0, "Tornade d'écailles : aveugle et repousse.", "Blind", 2, 1), { Name = "Tornade d'écailles", Cone = 140, Knockback = 60, Anim = "Spin", Color = rgb(255, 150, 40) }),
+	HI_PapillonMonarque_Envol = With(Def("Leap", "R", 8, 30, 30, 0, "Envol foudroyant sur la cible : venin.", "Poison", 3, 0.3), { Name = "Envol foudroyant", Cone = 55, Knockback = 35, Color = rgb(255, 150, 40) }),
+	HI_PapillonMonarque_NuageToxique = With(Def("ConeBurst", "F", 12, 18, 14, 0, "Nuage toxique tout autour de soi.", "Poison", 5, 0.4), { Name = "Nuage toxique", Cone = 180, Knockback = 0, Anim = "Spin", Color = rgb(180, 220, 60) }),
+
+	-- Libellule Empereur (Volant, la plus rapide) : la forme insecte complète Interception (F).
+	IF_LibelluleEmpereur_Machoires = With(Def("StatusBite", "LeftClick", 1.0, 0, 0, 0, "Mâchoires de chasse : saignement.", "Bleed", 2, 0.2), { Name = "Mâchoires de chasse", Anim = "Bite", Color = rgb(60, 150, 255) }),
+	IF_LibelluleEmpereur_Interception = With(Def("LungeCharge", "E", 5, 22, 24, 0, "Fond en ligne droite sur la proie."), { Name = "Interception", Cone = 40, Knockback = 35, Color = rgb(60, 150, 255) }),
+	IF_LibelluleEmpereur_Vrille = With(Def("Leap", "R", 7, 18, 24, 0, "Vrille aérienne sur la proie."), { Name = "Vrille", Cone = 55, Color = rgb(60, 150, 255) }),
+	HI_LibelluleEmpereur_Serres = With(Def("StatusBite", "LeftClick", 0.85, 0, 0, 0, "Serres-épines : saignement.", "Bleed", 3, 0.3), { Name = "Serres", Knockback = 45, Anim = "Bite", Color = rgb(70, 170, 255) }),
+	HI_LibelluleEmpereur_Supersonique = With(Def("LungeCharge", "E", 5, 36, 32, 0, "Ruée supersonique."), { Name = "Ruée supersonique", Cone = 50, Knockback = 60, Color = rgb(70, 170, 255) }),
+	HI_LibelluleEmpereur_AilesLames = With(Def("ConeBurst", "R", 9, 22, 14, 0, "Quatre ailes-lames : étourdit et repousse.", "Stun", 0.6, 1), { Name = "Ailes-lames", Cone = 120, Knockback = 50, Anim = "Spin", Color = rgb(70, 170, 255) }),
+	HI_LibelluleEmpereur_Rapt = With(Def("Grab", "F", 9, 26, 12, 0, "Rapt aérien : saisit puis projette la proie."), { Name = "Rapt aérien", Knockback = 70, Color = rgb(70, 170, 255) }),
+
+	-- Bousier (Tank bagarreur) : ses pouvoirs d'espèce (InsectData) puis sa forme insecte.
+	IF_Bousier_BouleDeFumier = With(Def("Projectile", "E", 7, 22, 24, 0, "Lance une boule de fumier : ralentit.", "Slow", 2, 0.5), { Name = "Boule de fumier", Knockback = 30, Anim = "Shoot", Color = rgb(120, 85, 50) }),
+	IF_Bousier_Roulade = With(Def("LungeCharge", "R", 8, 24, 16, 0, "Roule en boule et percute."), { Name = "Roulade", Cone = 50, Knockback = 55, Color = rgb(120, 85, 50) }),
+	IF_Bousier_CoupDePelle = With(Def("StatusBite", "LeftClick", 1.5, 0, 0, 0, "Coup de tête-pelle : le coup final projette."), { Name = "Coup de pelle", Knockback = 45, Anim = "Bite", Color = rgb(120, 85, 50) }),
+	IF_Bousier_Pelletee = With(Def("ConeBurst", "F", 9, 14, 8, 0, "Pelletée de terre : aveugle devant soi.", "Blind", 2, 1), { Name = "Pelletée de terre", Cone = 70, Knockback = 20, Anim = "Slam", Color = rgb(140, 105, 70) }),
+	HI_Bousier_Poings = With(Def("StatusBite", "LeftClick", 1.3, 0, 0, 0, "Poings de bousier : le coup final projette.", "Slow", 1, 0.3), { Name = "Poings de bousier", Knockback = 70, Anim = "Bite", Color = rgb(140, 100, 60) }),
+	HI_Bousier_BouleGeante = With(Def("Projectile", "E", 8, 42, 34, 0, "Boule géante : étourdit à l'impact.", "Stun", 1, 1), { Name = "Boule géante", Knockback = 70, Anim = "Shoot", Color = rgb(140, 100, 60) }),
+	HI_Bousier_RouleauCompresseur = With(Def("LungeCharge", "R", 9, 46, 24, 0, "Rouleau compresseur."), { Name = "Rouleau compresseur", Cone = 60, Knockback = 85, Color = rgb(140, 100, 60) }),
+	HI_Bousier_Eruption = With(Def("ConeBurst", "F", 12, 30, 14, 0, "Éruption de terre tout autour : étourdit.", "Stun", 1.2, 1), { Name = "Éruption de terre", Cone = 160, Knockback = 40, Anim = "Slam", Color = rgb(140, 105, 70) }),
+
+	-- ==========================================
 	-- 5 ANIMAUX GÉANTS (pilotés par l'IA, Slot = "AI")
 	-- ==========================================
-	PiqueDuCiel = Def("LungeCharge", "AI", 8, 90, 40, 0, "L'oiseau fond du ciel à grande vitesse sur une proie à découvert."),
+	-- Clé distincte de PiqueDuCiel (Oiseau jouable) : un doublon écrasait le E du joueur.
+	PiqueDuCielGeant = Def("LungeCharge", "AI", 8, 90, 40, 0, "L'oiseau fond du ciel à grande vitesse sur une proie à découvert."),
 	LangueGrappinCamouflage = Def("Grab", "AI", 10, 55, 22, 0, "Langue grappin ultra-rapide qui colle et avale la proie."),
 	AspirationEtSautHorsDeLEau = Def("ConeBurst", "AI", 12, 70, 14, 0, "Aspire les insectes proches puis saute hors de l'eau."),
 	CarapaceInvulnerableDeFace = Def("ArmorBuff", "AI", 0, 1, 0, 0, "Invulnérable de face, vulnérable uniquement attaqué par l'arrière."),

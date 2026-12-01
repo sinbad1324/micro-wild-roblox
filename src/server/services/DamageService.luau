@@ -64,6 +64,18 @@ function DamageService.ApplyDamage(victimCharacter: Model, rawAmount: number, so
 
 	local resolvedSource: DamageSource = source or {}
 	local amount = rawAmount
+
+	-- Esquive en cours (CombatService "DodgeUntil") : coup évité = esquive parfaite, contre armé.
+	local dodgeUntil = victimCharacter:GetAttribute("DodgeUntil")
+	if type(dodgeUntil) == "number" and dodgeUntil > os.clock() and resolvedSource.IsDamageOverTime ~= true then
+		victimCharacter:SetAttribute("DodgeUntil", nil)
+		victimCharacter:SetAttribute("CounterUntil", os.clock() + 1.5)
+		if not fxRemote then
+			fxRemote = Remotes.Get("CombatFx")
+		end
+		(fxRemote :: RemoteEvent):FireAllClients("Dodge", victimCharacter, true, nil, nil)
+		return false
+	end
 	local victimPlayer = Players:GetPlayerFromCharacter(victimCharacter)
 
 	if victimPlayer then

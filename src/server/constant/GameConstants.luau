@@ -53,6 +53,7 @@ local GameConstants = {
 		VeuveNoire = true,
 		AraigneeSauteuse = true,
 		Ephemere = true,
+		Bousier = true,
 	} :: { [string]: boolean },
 
 	-- Espèces dont la larve naît et grandit dans l'eau (GDD §2) : leur "nid IA" est la mare.

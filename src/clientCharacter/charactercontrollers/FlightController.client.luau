@@ -271,6 +271,10 @@ local function canFlyNow(): boolean
 	if player:GetAttribute("Stage") ~= "Adulte" then
 		return false -- le vol ne se débloque qu'à l'âge adulte (GDD), jamais en Larve/Mue
 	end
+	-- Choix de design : l'homme-insecte combat au sol (ses ailes ne portent pas le corps bipède).
+	if player:GetAttribute("Transformed") == true then
+		return false
+	end
 	local speciesId = (player:GetAttribute("Species") :: string) or "FourmiRousse"
 	local species = InsectData[speciesId]
 	return if species then species.CanFly else false

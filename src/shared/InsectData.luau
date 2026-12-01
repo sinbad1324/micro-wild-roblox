@@ -246,6 +246,24 @@ local InsectData: { [string]: InsectInfo } = {
 		Abilities = { "MimetismeBrindille", "AutotomieFuite" },
 		Description = "Indétectable par l'Oiseau et le Caméléon lorsqu'il reste immobile sur un arbre.",
 	},
+	Bousier = {
+		Id = "Bousier",
+		Name = "Bousier",
+		Category = "Terrestre",
+		Diet = "Omnivore",
+		GrowthType = "Metamorphose",
+		CanClimbWalls = true,
+		CanFly = true,
+		CanSwim = false,
+		CanWalkOnWater = false,
+		MaxHealth = 230,
+		WalkSpeed = 13,
+		Damage = 26,
+		IdealTempMin = 10,
+		IdealTempMax = 40,
+		Abilities = { "IF_Bousier_BouleDeFumier", "IF_Bousier_Roulade", "CarapaceResistante" },
+		Description = "Bagarreur trapu : roule sa boule de fumier sur ses ennemis et encaisse les coups.",
+	},
 
 	-- ==========================================
 	-- B. VOLANTS (10 ESPÈCES)

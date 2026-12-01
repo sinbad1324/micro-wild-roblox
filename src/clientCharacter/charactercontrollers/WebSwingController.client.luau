@@ -98,6 +98,10 @@ local function canBind(): boolean
 	if humanoid.Health <= 0 or player:GetAttribute("Stage") ~= "Adulte" or player:GetAttribute("IsGrabbed") == true then
 		return false
 	end
+	-- Homme-insecte : pas de fil, F revient à l'attaque hybride (AbilityController).
+	if player:GetAttribute("Transformed") == true then
+		return false
+	end
 	if character:GetAttribute("Status_Stun") == true then
 		return false
 	end
@@ -320,7 +324,7 @@ local stepConnection = RunService.RenderStepped:Connect(function(deltaTime: numb
 end)
 
 refreshBinding()
-for _, attribute in ipairs({ "Species", "Stage", "IsGrabbed" }) do
+for _, attribute in ipairs({ "Species", "Stage", "IsGrabbed", "Transformed" }) do
 	player:GetAttributeChangedSignal(attribute):Connect(refreshBinding)
 end
 character:GetAttributeChangedSignal("Status_Stun"):Connect(refreshBinding)

@@ -22,6 +22,7 @@ local humanoid = character:WaitForChild("Humanoid") :: Humanoid
 
 local InsectData = require(ReplicatedStorage.shared.InsectData)
 local SwimProfiles = require(ReplicatedStorage.shared.SwimProfiles)
+local Breathing = require(ReplicatedStorage.shared.Breathing)
 local CharacterState = require(character:WaitForChild("characterState"):WaitForChild("CharacterState"))
 
 local SWIM_SPEED_FACTOR = 0.6
@@ -63,6 +64,19 @@ linearVelocity.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
 linearVelocity.MaxForce = 50000
 linearVelocity.Enabled = false
 linearVelocity.Parent = rootPart
+
+-- Assiette d'insecte : l'eau Terrain met le Humanoid en état "Swimming" (nage humaine) qui redresse
+-- le corps à la VERTICALE dès qu'on est un peu profond. On garde le corps à plat, tourné dans le sens
+-- de la nage, juste incliné (±20°) pour plonger ou remonter.
+local SWIM_MAX_PITCH = math.rad(20)
+local alignOrientation = Instance.new("AlignOrientation")
+alignOrientation.Mode = Enum.OrientationAlignmentMode.OneAttachment
+alignOrientation.Attachment0 = attachment
+alignOrientation.MaxTorque = 1e7
+alignOrientation.Responsiveness = 30
+alignOrientation.Enabled = false
+alignOrientation.Parent = rootPart
+local swimLook = Vector3.new(0, 0, -1)
 
 -- Glisse des marcheurs sur l'eau : plan horizontal seulement, l'axe Y reste libre (saut, chute).
 local glideVelocity = Instance.new("LinearVelocity")
@@ -111,6 +125,7 @@ local function stopSwimming()
 	end
 	vectorForce.Enabled = false
 	linearVelocity.Enabled = false
+	alignOrientation.Enabled = false
 	swimVelocity = Vector3.zero
 	CharacterState.IsSwimming = false
 	CharacterState.SetVerticalControls("Swim", false)
@@ -158,11 +173,7 @@ local function updateWaterWalker(deltaTime: number, waterLevel: number)
 
 	local horizontal = CharacterState.GetWorldMove(humanoid)
 	-- WalkSpeed serveur : statuts (étourdi, glu, ralenti) déjà inclus par MovementService.
-	-- Le vent en surface de la mare fait légèrement dériver les patineurs d'eau (Gerris, Éphémère...).
-	local rawWind = workspace:GetAttribute("WindVector")
-	local surfaceWind = if typeof(rawWind) == "Vector3" and player:GetAttribute("InShelterOrColony") ~= true
-		then Vector3.new(rawWind.X, 0, rawWind.Z) * 0.42
-		else Vector3.zero
+	-- Pas de vent sur l'eau : les patineurs ne dérivent plus (seule la marée fait bouger l'eau).
 	if not glideVelocity.Enabled then
 		local velocity = rootPart.AssemblyLinearVelocity
 		glide = Vector3.new(velocity.X, 0, velocity.Z)
@@ -179,14 +190,31 @@ local function updateWaterWalker(deltaTime: number, waterLevel: number)
 		if glide.Magnitude > cap then
 			glide = glide.Unit * cap
 		end
-		glide += surfaceWind * deltaTime
 	else
-		local desired = horizontal * humanoid.WalkSpeed * GLIDE_SPEED_FACTOR + surfaceWind
+		local desired = horizontal * humanoid.WalkSpeed * GLIDE_SPEED_FACTOR
 		local sharpness = if horizontal.Magnitude > 0.05 then GLIDE_ACCEL_SHARPNESS else GLIDE_DECEL_SHARPNESS
 		glide = glide:Lerp(desired, 1 - math.exp(-sharpness * deltaTime))
 	end
 	glideVelocity.PlaneVelocity = Vector2.new(glide.X, glide.Z)
 	glideVelocity.Enabled = true
+end
+
+-- Poisson hors de l'eau : il ne nage pas dans l'air, il se débat par sursauts au sol.
+local FLOP_PERIOD = 0.7
+local nextFlopAt = 0
+local function flopOnLand(speciesId: string, waterLevel: number?)
+	if Breathing.For(speciesId, false).Kind ~= "Branchies" or player:GetAttribute("Stage") ~= "Adulte" then
+		return
+	end
+	local outOfWater = waterLevel == nil or rootPart.Position.Y > waterLevel or not isInAnyPondZone()
+	if not outOfWater or humanoid.FloorMaterial == Enum.Material.Air or os.clock() < nextFlopAt then
+		return
+	end
+	nextFlopAt = os.clock() + FLOP_PERIOD * (0.7 + math.random() * 0.6)
+	local angle = math.random() * math.pi * 2
+	rootPart.AssemblyLinearVelocity = Vector3.new(math.cos(angle) * 6, 18 + math.random() * 8, math.sin(angle) * 6)
+	rootPart.AssemblyAngularVelocity = Vector3.new(0, 0, (math.random() - 0.5) * 16) -- se tortille
+	character:SetAttribute("ImpulseUntil", os.clock() + 0.3)
 end
 
 local connection: RBXScriptConnection? = nil
@@ -208,6 +236,7 @@ connection = RunService.RenderStepped:Connect(function(deltaTime: number)
 	end
 
 	local isInZone = isInAnyPondZone()
+	flopOnLand(speciesId, waterLevel)
 
 	if canWalkOnWater and isInZone then
 		-- Glisse à la surface : on ne plonge pas, le flotteur ancré colle au joueur.
@@ -238,6 +267,9 @@ connection = RunService.RenderStepped:Connect(function(deltaTime: number)
 		CharacterState.SetVerticalControls("Swim", true)
 		CharacterState.SetVerticalControls("SwimSurface", false)
 		swimVelocity = rootPart.AssemblyLinearVelocity * ENTRY_MOMENTUM
+		local look = rootPart.CFrame.LookVector
+		local flatLook = Vector3.new(look.X, 0, look.Z)
+		swimLook = if flatLook.Magnitude > 0.1 then flatLook.Unit else swimLook
 	end
 
 	local swimSpeed = humanoid.WalkSpeed * SWIM_SPEED_FACTOR
@@ -314,6 +346,15 @@ connection = RunService.RenderStepped:Connect(function(deltaTime: number)
 	end
 	linearVelocity.VectorVelocity = swimVelocity
 	linearVelocity.Enabled = true
+
+	-- Corps à plat : cap = sens de nage horizontal (gardé à l'arrêt), petite inclinaison selon la montée.
+	local flatVelocity = Vector3.new(swimVelocity.X, 0, swimVelocity.Z)
+	if flatVelocity.Magnitude > 1 then
+		swimLook = flatVelocity.Unit
+	end
+	local pitch = math.clamp(math.atan2(swimVelocity.Y, math.max(flatVelocity.Magnitude, 4)), -SWIM_MAX_PITCH, SWIM_MAX_PITCH)
+	alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, swimLook) * CFrame.Angles(pitch, 0, 0)
+	alignOrientation.Enabled = true
 end)
 
 local function cleanup()

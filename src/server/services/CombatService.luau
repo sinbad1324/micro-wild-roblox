@@ -18,6 +18,7 @@ local ServerScriptService = game:GetService("ServerScriptService")
 local AbilityCatalog = require(ReplicatedStorage.shared.AbilityCatalog)
 local InsectData = require(ReplicatedStorage.shared.InsectData)
 local EvolutionTraits = require(ReplicatedStorage.shared.EvolutionTraits)
+local InsectForms = require(ReplicatedStorage.shared.InsectForms)
 local Remotes = require(ReplicatedStorage.shared.Remotes)
 local GameConstants = require(ServerScriptService.constant.GameConstants)
 local DamageService = require(ServerScriptService.services.DamageService)
@@ -128,6 +129,36 @@ local function startCooldown(player: Player, key: string, seconds: number)
 	playerCooldowns[key] = os.clock() + seconds
 end
 
+-- Limiteur de requêtes (fenêtre glissante d'1 s) : un exploit qui spamme un remote est ignoré
+-- avant toute recherche de cible.
+local requestTimes: { [Player]: { [string]: { number } } } = {}
+local function allowRequest(player: Player, key: string, maxPerSecond: number): boolean
+	local now = os.clock()
+	local perPlayer = requestTimes[player]
+	if not perPlayer then
+		perPlayer = {}
+		requestTimes[player] = perPlayer
+	end
+	local times = perPlayer[key]
+	if not times then
+		times = {}
+		perPlayer[key] = times
+	end
+	while #times > 0 and now - times[1] > 1 do
+		table.remove(times, 1)
+	end
+	if #times >= maxPerSecond then
+		return false
+	end
+	table.insert(times, now)
+	return true
+end
+
+-- Pouvoirs de la forme active (insecte ou homme-insecte) ; getSpecies garde le repli d'espèce.
+local function activeAbilities(player: Player): { string }
+	return InsectForms.AbilityIds(getSpecies(player).Id, InsectForms.IsTransformed(player))
+end
+
 -- Multiplicateur de puissance selon le stade (une larve mord faiblement, un oeuf pas du tout).
 local function stagePowerFactor(player: Player): number
 	local stage = player:GetAttribute("Stage")
@@ -217,6 +248,9 @@ end
 
 -- Envoie une poussée au client propriétaire de la physique de la victime.
 local function knockback(target: Target, direction: Vector3, strength: number)
+	if strength <= 0 then
+		return -- Knockback = 0 dans AbilityCatalog : pas de poussée (filets, cocons)
+	end
 	direction = Vector3.new(direction.X, 0, direction.Z)
 	if direction.Magnitude < 0.01 then
 		direction = Vector3.new(0, 0, 1) -- cible "dans" l'attaquant : évite un .Unit NaN
@@ -377,7 +411,8 @@ local function startGrab(grabber: Player, grabberRoot: BasePart, definition: Abi
 		EscapePresses = 0,
 		EscapeNeeded = if strongGrip then GRAB_ESCAPE_PRESSES_STRONG else GRAB_ESCAPE_PRESSES,
 		ExpiresAt = os.clock() + GRAB_DURATION,
-		ThrowOnRelease = abilityId == "ProjectionMandibules",
+		-- Une prise avec Knockback (AbilityCatalog) projette aussi la proie au relâchement.
+		ThrowOnRelease = abilityId == "ProjectionMandibules" or (definition.Knockback or 0) > 0,
 		Anchor = grabberRoot.Position,
 		LastGrabberPosition = grabberRoot.Position,
 	}
@@ -488,7 +523,7 @@ end
 
 local function executeProjectile(player: Player, root: BasePart, definition: AbilityCatalog.AbilityDefinition, scale: number, color: Color3)
 	local range = definition.Range * math.max(scale, 0.6)
-	local targets = findTargets(player, root, range, 20)
+	local targets = findTargets(player, root, range, definition.Cone or 20)
 	local target = targets[1]
 	local startPosition = root.Position + root.CFrame.LookVector * 1.5
 	local endPosition = if target then target.Root.Position else startPosition + root.CFrame.LookVector * range
@@ -502,6 +537,7 @@ local function executeProjectile(player: Player, root: BasePart, definition: Abi
 			if (target.Root.Position - endPosition).Magnitude <= 6 + target.Radius then
 				if strike(player, target, definition.Power * stagePowerFactor(player), root, false) then
 					applyStatusFromDefinition(player, target, definition)
+					knockback(target, target.Root.Position - startPosition, definition.Knockback or 0)
 				end
 			end
 		end)
@@ -510,12 +546,12 @@ end
 
 local function executeConeBurst(player: Player, root: BasePart, definition: AbilityCatalog.AbilityDefinition, scale: number, color: Color3)
 	local range = definition.Range * math.max(scale, 0.6)
-	local targets = findTargets(player, root, range, 70)
+	local targets = findTargets(player, root, range, definition.Cone or 70)
 	local shaken: { Player } = {}
 	for _, target in ipairs(targets) do
 		if strike(player, target, definition.Power * stagePowerFactor(player), root, false) then
 			applyStatusFromDefinition(player, target, definition)
-			knockback(target, target.Root.Position - root.Position, 25)
+			knockback(target, target.Root.Position - root.Position, definition.Knockback or 25)
 			if target.Player then
 				table.insert(shaken, target.Player)
 			end
@@ -536,12 +572,12 @@ local function executeLunge(player: Player, root: BasePart, definition: AbilityC
 		if not currentRoot then
 			return
 		end
-		local targets = findTargets(player, currentRoot, math.max(GameConstants.BITE_RANGE, range * 0.5), 45)
+		local targets = findTargets(player, currentRoot, math.max(GameConstants.BITE_RANGE, range * 0.5), definition.Cone or 45)
 		local target = targets[1]
 		if target then
 			if strike(player, target, definition.Power * stagePowerFactor(player), currentRoot, true) then
 				applyStatusFromDefinition(player, target, definition)
-				knockback(target, target.Root.Position - currentRoot.Position, 55)
+				knockback(target, target.Root.Position - currentRoot.Position, definition.Knockback or 55)
 			end
 		end
 	end)
@@ -549,7 +585,7 @@ end
 
 local function executeLeap(player: Player, root: BasePart, definition: AbilityCatalog.AbilityDefinition, scale: number, slot: string)
 	local range = definition.Range * math.max(scale, 0.6)
-	local targets = findTargets(player, root, range, 50)
+	local targets = findTargets(player, root, range, definition.Cone or 50)
 	local target = targets[1]
 	local landing = if target then target.Root.Position else root.Position + root.CFrame.LookVector * range
 	Remotes.Get("AbilityCast"):FireClient(player, slot, "Leap", definition.Cooldown, range, landing)
@@ -569,6 +605,7 @@ local function executeLeap(player: Player, root: BasePart, definition: AbilityCa
 			if (currentRoot.Position - target.Root.Position).Magnitude <= GameConstants.BITE_RANGE + target.Radius + 3 then
 				if strike(player, target, definition.Power * stagePowerFactor(player), currentRoot, true) then
 					applyStatusFromDefinition(player, target, definition)
+					knockback(target, target.Root.Position - currentRoot.Position, definition.Knockback or 0)
 				end
 				return
 			end
@@ -578,7 +615,7 @@ end
 
 local function executeStatusBite(player: Player, root: BasePart, definition: AbilityCatalog.AbilityDefinition, scale: number, abilityId: string): boolean
 	local range = math.max(definition.Range, GameConstants.BITE_RANGE) * math.max(scale, 0.5)
-	local targets = findTargets(player, root, range, 60)
+	local targets = findTargets(player, root, range, definition.Cone or 60)
 	local target = targets[1]
 	if not target then
 		feedback(player, false, "Aucune cible à portée.")
@@ -586,6 +623,7 @@ local function executeStatusBite(player: Player, root: BasePart, definition: Abi
 	end
 	if strike(player, target, definition.Power * stagePowerFactor(player), root, true) then
 		applyStatusFromDefinition(player, target, definition)
+		knockback(target, target.Root.Position - root.Position, definition.Knockback or 0)
 		if abilityId == "SuccionDeSangXP" then
 			-- Boire le sang d'un géant rapporte gros (GDD : boost d'XP).
 			-- Une Maman PNJ n'est pas un géant : pas de farm de PE sur elle.
@@ -1067,17 +1105,7 @@ local function useAbility(player: Player, slot: string, aim: unknown)
 		return
 	end
 
-	local species = getSpecies(player)
-	local abilityId: string? = nil
-	local definition: AbilityCatalog.AbilityDefinition? = nil
-	for _, id in ipairs(species.Abilities) do
-		local candidate = AbilityCatalog[id]
-		if candidate and candidate.Slot == slot then
-			abilityId = id
-			definition = candidate
-			break
-		end
-	end
+	local abilityId, definition = InsectForms.FindForSlot(activeAbilities(player), slot)
 	if not abilityId or not definition then
 		feedback(player, false, "Aucun pouvoir sur cette touche.")
 		startCooldown(player, "NoAbility_" .. slot, 0.5)
@@ -1099,9 +1127,9 @@ local function useAbility(player: Player, slot: string, aim: unknown)
 	end
 
 	if primitive == "Projectile" then
-		executeProjectile(player, root, definition, scale, ABILITY_COLORS[abilityId] or Color3.fromRGB(200, 255, 120))
+		executeProjectile(player, root, definition, scale, definition.Color or ABILITY_COLORS[abilityId] or Color3.fromRGB(200, 255, 120))
 	elseif primitive == "ConeBurst" then
-		executeConeBurst(player, root, definition, scale, ABILITY_COLORS[abilityId] or Color3.fromRGB(255, 255, 255))
+		executeConeBurst(player, root, definition, scale, definition.Color or ABILITY_COLORS[abilityId] or Color3.fromRGB(255, 255, 255))
 	elseif primitive == "LungeCharge" then
 		executeLunge(player, root, definition, scale, slot)
 	elseif primitive == "Leap" then
@@ -1127,9 +1155,142 @@ local function useAbility(player: Player, slot: string, aim: unknown)
 	else
 		startCooldown(player, abilityId, definition.Cooldown)
 		if primitive ~= "LungeCharge" and primitive ~= "Leap" then
-			Remotes.Get("AbilityCast"):FireClient(player, slot, primitive, definition.Cooldown, definition.Range, nil)
+			-- Anim : repère d'animation du client ; Lunge / Leap gardent leur sorte (le client y applique la vitesse).
+			Remotes.Get("AbilityCast"):FireClient(player, slot, definition.Anim or primitive, definition.Cooldown, definition.Range, nil)
 		end
 	end
+end
+
+-- ============================================================
+-- Combat développé : combo de morsures, attaque chargée, esquive / contre (toutes espèces)
+-- ============================================================
+
+local COMBO_WINDOW = 1.0 -- s entre deux morsures réussies pour enchaîner
+local COMBO_MULTIPLIERS = { 1, 1.15, 1.6 } -- 3e morsure = coup final
+local COMBO_FINISHER_KNOCKBACK = 32
+-- Forme homme-insecte : combo M1 en 4 coups, plus rapide, coup final qui projette et étourdit.
+local HYBRID_COMBO_MULTIPLIERS = { 1, 1.1, 1.3, 1.8 }
+local HYBRID_BITE_COOLDOWN_FACTOR = 0.8
+local HYBRID_FINISHER_KNOCKBACK = 45
+local HYBRID_FINISHER_STUN = 0.5
+local COUNTER_MULTIPLIER = 1.5 -- morsure de contre après une esquive parfaite
+local HEAVY_COOLDOWN = 5
+local HEAVY_MIN_CHARGE = 0.25
+local HEAVY_MAX_CHARGE = 1.2
+local HEAVY_SLOW = 0.45 -- on avance lentement en armant le coup
+local HEAVY_RANGE_FACTOR = 1.5
+local HEAVY_CONE = 110
+local HEAVY_MAX_TARGETS = 3
+local DODGE_COOLDOWN = 1.2
+local DODGE_IFRAMES = 0.35 -- invulnérable pendant l'esquive (DamageService lit "DodgeUntil")
+
+local comboStep: { [Player]: number } = {}
+local comboAt: { [Player]: number } = {}
+local heavyStart: { [Player]: number } = {}
+
+local function canFight(player: Player): (Model?, BasePart?)
+	local character, root = getAliveRoot(player)
+	if not character or not root or player:GetAttribute("IsGrabbed") == true then
+		return nil, nil
+	end
+	if stagePowerFactor(player) <= 0 or StatusEffectService.Has(character, "Stun") then
+		return nil, nil
+	end
+	return character, root
+end
+
+-- Contre : une esquive parfaite (DamageService) arme la prochaine attaque.
+local function consumeCounter(character: Model): boolean
+	local counterUntil = character:GetAttribute("CounterUntil")
+	if type(counterUntil) == "number" and counterUntil > os.clock() then
+		character:SetAttribute("CounterUntil", nil)
+		return true
+	end
+	return false
+end
+
+local function cancelHeavy(player: Player)
+	heavyStart[player] = nil
+	MovementService.RemoveModifier(player, "HeavyCharge")
+	local character = player.Character
+	if character then
+		character:SetAttribute("Charging", nil)
+	end
+end
+
+local function releaseHeavy(player: Player)
+	local startedAt = heavyStart[player]
+	if not startedAt then
+		return
+	end
+	cancelHeavy(player)
+	local character, root = canFight(player)
+	if not character or not root then
+		return
+	end
+	local held = math.clamp(os.clock() - startedAt, 0, HEAVY_MAX_CHARGE)
+	-- Relâché trop tôt : coup avorté, petite recharge (pas de spam de coups chargés gratuits).
+	if held < HEAVY_MIN_CHARGE then
+		startCooldown(player, "Heavy", 1)
+		Remotes.Get("AbilityCast"):FireClient(player, "Heavy", "Heavy", 1, 0, nil)
+		return
+	end
+	local charge = (held - HEAVY_MIN_CHARGE) / (HEAVY_MAX_CHARGE - HEAVY_MIN_CHARGE) -- 0..1
+	startCooldown(player, "Heavy", HEAVY_COOLDOWN)
+	breakCamouflage(player)
+	local species = getSpecies(player)
+	local range = GameConstants.BITE_RANGE * HEAVY_RANGE_FACTOR * math.max(character:GetScale(), 0.5)
+	local look = root.CFrame.LookVector
+	local damage = species.Damage * stagePowerFactor(player) * (1.4 + 1.1 * charge)
+	if consumeCounter(character) then
+		damage *= COUNTER_MULTIPLIER
+	end
+	Remotes.Get("AbilityCast"):FireClient(player, "Heavy", "Heavy", HEAVY_COOLDOWN, range, nil)
+	fx("Heavy", root.Position + look * range * 0.6, charge, look, character)
+	local targets = findTargets(player, root, range, HEAVY_CONE)
+	for i = 1, math.min(#targets, HEAVY_MAX_TARGETS) do
+		local target = targets[i]
+		if strike(player, target, damage, root, true) then
+			knockback(target, target.Root.Position - root.Position, 30 + 40 * charge)
+			if target.Player then
+				cameraShake({ target.Player }, 0.6 + 0.6 * charge, 0.3)
+			end
+		end
+	end
+	cameraShake({ player }, 0.35 + 0.5 * charge, 0.25)
+end
+
+local function onHeavy(player: Player, phase: unknown)
+	if phase == "Start" then
+		local character = canFight(player)
+		if not character or heavyStart[player] or isOnCooldown(player, "Heavy") then
+			return
+		end
+		local startedAt = os.clock()
+		heavyStart[player] = startedAt
+		MovementService.AddModifier(player, "HeavyCharge", "Multiplier", HEAVY_SLOW)
+		character:SetAttribute("Charging", true) -- aura de charge rendue par les clients
+		-- Jamais relâché (déconnexion, perte de focus) : coup lâché tout seul à pleine charge.
+		task.delay(HEAVY_MAX_CHARGE + 0.4, function()
+			if heavyStart[player] == startedAt then
+				releaseHeavy(player)
+			end
+		end)
+	elseif phase == "Release" then
+		releaseHeavy(player)
+	end
+end
+
+local function onDodge(player: Player)
+	local character = canFight(player)
+	if not character or isOnCooldown(player, "Dodge") then
+		return
+	end
+	startCooldown(player, "Dodge", DODGE_COOLDOWN)
+	cancelHeavy(player) -- esquiver annule la charge
+	-- Le déplacement est fait par le client (il possède sa physique) ; le serveur pose les i-frames.
+	character:SetAttribute("DodgeUntil", os.clock() + DODGE_IFRAMES)
+	fx("Dodge", character, false, nil, nil)
 end
 
 -- ============================================================
@@ -1150,30 +1311,57 @@ local function onBite(player: Player)
 	end
 
 	local species = getSpecies(player)
-	-- Certaines espèces ont une morsure spéciale sur le clic gauche (venin, mâchoires de requin...).
-	local special: AbilityCatalog.AbilityDefinition? = nil
-	for _, id in ipairs(species.Abilities) do
-		local candidate = AbilityCatalog[id]
-		if candidate and candidate.Slot == "LeftClick" then
-			special = candidate
-			break
-		end
-	end
+	local transformed = InsectForms.IsTransformed(player)
+	local stats = InsectForms.StatsFor(player)
+	-- Morsure spéciale du clic gauche de la forme active (venin, mâchoires...). Power = 0 : dégâts
+	-- de l'espèce, la définition n'ajoute que statut et poussée du coup final.
+	local _, special = InsectForms.FindForSlot(activeAbilities(player), "LeftClick")
 	local cooldown = if special then math.max(GameConstants.BITE_COOLDOWN, special.Cooldown * 0.5) else GameConstants.BITE_COOLDOWN
+	cooldown /= math.max(stats.AttackSpeed, 0.1)
+	if transformed then
+		cooldown *= HYBRID_BITE_COOLDOWN_FACTOR
+	end
 	startCooldown(player, "Bite", cooldown)
 	breakCamouflage(player)
 
-	local range = GameConstants.BITE_RANGE * math.max(character:GetScale(), 0.5)
+	local range = GameConstants.BITE_RANGE * math.max(character:GetScale(), 0.5) * stats.Reach
 	local target = findTargets(player, root, range, 60)[1]
 	Remotes.Get("AbilityCast"):FireClient(player, "LeftClick", "Bite", cooldown, range, nil)
 	if not target then
+		comboStep[player] = 0 -- morsure dans le vide : le combo retombe
 		return
 	end
-	local damage = (if special then special.Power else species.Damage) * factor
+	-- Combo : morsures réussies enchaînées (fenêtre COMBO_WINDOW), la dernière est un coup final
+	-- (3e en forme insecte, 4e en forme homme-insecte).
+	local multipliers = if transformed then HYBRID_COMBO_MULTIPLIERS else COMBO_MULTIPLIERS
+	local now = os.clock()
+	local step = if now - (comboAt[player] or 0) <= COMBO_WINDOW then (comboStep[player] or 0) % #multipliers + 1 else 1
+	local counter = consumeCounter(character)
+	local base = if special and special.Power > 0 then special.Power else species.Damage
+	local damage = base * factor * multipliers[step]
+	if counter then
+		damage *= COUNTER_MULTIPLIER
+	end
 	if strike(player, target, damage, root, true) then
+		comboStep[player] = step
+		comboAt[player] = now
+		fx("Combo", character, step, target.Root.Position, counter)
+		if step == #multipliers then
+			local push = special and special.Knockback
+			if transformed then
+				knockback(target, target.Root.Position - root.Position, push or HYBRID_FINISHER_KNOCKBACK)
+				StatusEffectService.Apply(target.Model, "Stun", HYBRID_FINISHER_STUN, 1, player.UserId)
+				cameraShake({ player }, 0.6, 0.25)
+			else
+				knockback(target, target.Root.Position - root.Position, push or COMBO_FINISHER_KNOCKBACK)
+				cameraShake({ player }, 0.4, 0.2)
+			end
+		end
 		if special and special.Status and player:GetAttribute("Stage") == "Adulte" then
 			applyStatusFromDefinition(player, target, special)
 		end
+	else
+		comboStep[player] = 0
 	end
 end
 
@@ -1238,9 +1426,37 @@ function CombatService.IsGrabbed(model: Model): boolean
 	return grabsByVictim[model] ~= nil
 end
 
+-- Le joueur tient-il une proie (TransformService refuse la transformation pendant une prise) ?
+function CombatService.IsGrabbing(player: Player): boolean
+	return grabsByGrabber[player] ~= nil
+end
+
+-- Limiteur partagé (fenêtre d'1 s) pour les autres services qui reçoivent des remotes.
+CombatService.AllowRequest = allowRequest
+
 function CombatService.Start()
-	Remotes.Get("RequestLeftClickBite").OnServerEvent:Connect(onBite)
+	Remotes.Get("RequestLeftClickBite").OnServerEvent:Connect(function(player)
+		if allowRequest(player, "Bite", 12) then
+			onBite(player)
+		end
+	end)
+	Remotes.Get("RequestHeavy").OnServerEvent:Connect(function(player, phase: unknown)
+		if allowRequest(player, "Heavy", 8) then
+			onHeavy(player, phase)
+		end
+	end)
+	Remotes.Get("RequestDodge").OnServerEvent:Connect(function(player)
+		if allowRequest(player, "Dodge", 8) then
+			onDodge(player)
+		end
+	end)
+	Players.PlayerRemoving:Connect(function(player)
+		comboStep[player], comboAt[player], heavyStart[player] = nil, nil, nil
+	end)
 	Remotes.Get("RequestUseAbility").OnServerEvent:Connect(function(player, slot: unknown, aim: unknown)
+		if not allowRequest(player, "Ability", 10) then
+			return
+		end
 		if slot == "E" or slot == "R" then
 			useAbility(player, slot :: string, aim)
 		end
@@ -1256,6 +1472,9 @@ function CombatService.Start()
 		end
 	end)
 	Remotes.Get("RequestGrab").OnServerEvent:Connect(function(player)
+		if not allowRequest(player, "Grab", 6) then
+			return
+		end
 		if grabsByGrabber[player] then
 			releaseGrab(grabsByGrabber[player], "Le prédateur vous relâche.")
 			return
@@ -1275,6 +1494,7 @@ function CombatService.Start()
 			releaseGrab(victimState, nil)
 		end
 		cooldowns[player] = nil
+		requestTimes[player] = nil
 		escapePressTimes[player] = nil
 		stillSince[player] = nil
 		for _, web in ipairs(webs[player] or {}) do

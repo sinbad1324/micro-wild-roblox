@@ -9,6 +9,7 @@
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Breathing = require(ReplicatedStorage.shared.Breathing)
 
 local InsectData = require(ReplicatedStorage.shared.InsectData)
 local UiTheme = require(script.Parent.UiTheme)
@@ -195,7 +196,9 @@ function DeathScreenView.Mount()
 			return "⚔️ Tué par " .. (if attacker then attacker.DisplayName else "un autre insecte")
 		end
 		if numberAttribute("Oxygen", 100) <= 0 then
-			return "🫧 Noyé : plus d'oxygène"
+			local speciesId = player:GetAttribute("Species")
+			local profile = Breathing.For(if typeof(speciesId) == "string" then speciesId else "", false)
+			return if Breathing.BreathesWater(profile) then "🐟 Asphyxié hors de l'eau" else "🫧 Noyé : plus d'oxygène"
 		end
 		if numberAttribute("Hunger", 100) <= 0 then
 			return "🍖 Mort de faim"

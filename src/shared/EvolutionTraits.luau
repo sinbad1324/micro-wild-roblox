@@ -11,6 +11,8 @@
 -- Partagé : le serveur applique et valide, le client affiche les choix.
 
 local InsectData = require(script.Parent.InsectData)
+local MasteryQuests = require(script.Parent.MasteryQuests)
+local InsectForms = require(script.Parent.InsectForms)
 
 export type XpSource = "Chasse" | "Manger" | "Travail"
 export type Bonus = { Damage: number?, Armor: number?, Speed: number?, Health: number?, Xp: number? }
@@ -122,6 +124,19 @@ function EvolutionTraits.Totals(player: Player): Totals
 	if caste then
 		addBonus(totals, caste.Bonus, 1)
 	end
+	-- Bonus permanents des quêtes de maîtrise accomplies.
+	local rank = player:GetAttribute("MasteryRank")
+	if type(rank) == "number" then
+		for index = 1, math.min(rank, #MasteryQuests.LIST) do
+			addBonus(totals, MasteryQuests.LIST[index].Bonus, 1)
+		end
+	end
+	-- Rôle de l'espèce (défense) et forme homme-insecte (vie, dégâts, vitesse), voir InsectForms.
+	local transform = InsectForms.TransformBonus(player)
+	totals.Damage += transform.Damage
+	totals.Speed += transform.Speed
+	totals.Health += transform.Health
+	totals.Armor += InsectForms.StatsFor(player).Defense + transform.Armor
 	totals.Armor = math.clamp(totals.Armor, 0, 0.5)
 	return totals
 end

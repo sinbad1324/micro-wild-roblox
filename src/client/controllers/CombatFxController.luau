@@ -278,6 +278,71 @@ local FLASH_LAYERS: { Layer } = {
 	{ Texture = 16718212610, Count = 14, Life = { 0.3, 0.6 }, LE = 0.4, ZO = 2, Speed = { 3, 6 }, Spread = 180, Drag = 6, Size = { { 0, 0.12 }, { 1, 0 } } },
 }
 
+-- ---------- Combat développé (recettes "Crescent Combo Slash", "Jump Launch Burst", auras) ----------
+-- Croissant de morsure : arc vertical (hôte orienté pour que +Y = direction du coup, flipbook
+-- demi-cercle OneShot ~0.2 s), copie sombre derrière pour le contraste, étincelles à la pointe.
+local CRESCENT = 18919350112 -- flipbook 4x4 d'arc
+local SLASH_LAYERS: { Layer } = {
+	{ Texture = CRESCENT, Count = 1, Life = { 0.22 }, Color = BLACK, ZO = 0, Orient = Enum.ParticleOrientation.VelocityPerpendicular,
+		Size = { { 0, 3.4 }, { 1, 3.8 } }, Transp = { { 0, 0.35 }, { 1, 1 } }, Grid = Enum.ParticleFlipbookLayout.Grid4x4 },
+	{ Texture = CRESCENT, Count = 1, Life = { 0.2 }, LE = 0.6, Bri = 4, ZO = 1, Orient = Enum.ParticleOrientation.VelocityPerpendicular,
+		Size = { { 0, 3 }, { 1, 3.4 } }, Grid = Enum.ParticleFlipbookLayout.Grid4x4 },
+	{ Texture = 16924383752, Count = 8, Life = { 0.2, 0.35 }, Color = WHITE, LE = 0.5, Bri = 5, ZO = 2, Speed = { 12, 20 }, Spread = 35, Drag = 18,
+		Orient = Enum.ParticleOrientation.VelocityParallel, Rot = { 90 }, Size = { { 0, 0 }, { 0.2, 0.05 }, { 1, 0.5 } } },
+}
+
+-- Coup final / contre : onde au sol + double éclair + poussière (le coup qui repousse).
+local FINISHER_LAYERS: { Layer } = {
+	{ Texture = 8133065785, Count = 1, Life = { 0.35 }, Color = BLACK, ZO = 0, Size = { { 0, 0 }, { 0.2, 6 }, { 1, 7 } }, Transp = SNAP_TRANSP, Rot = { -180, 180 } },
+	{ Texture = 130296383221950, Count = 2, Life = { 0.12 }, LE = 1, Bri = 4, ZO = 4, Size = { { 0, 6 }, { 1, 2 } }, Rot = { -45, 45 } },
+	{ Texture = 13460763338, Count = 1, Life = { 0.4 }, LE = 0.6, Bri = 3, ZO = 2, Orient = Enum.ParticleOrientation.VelocityPerpendicular,
+		Size = { { 0, 1 }, { 0.6, 5 }, { 1, 7 } }, Transp = { { 0, 0.2 }, { 1, 1 } } },
+	{ Texture = 15635861050, Count = 5, Life = { 0.45, 0.7 }, Color = DUST, ZO = 0, Speed = { 6, 10 }, Spread = 80, Drag = 10,
+		Size = { { 0, 1 }, { 1, 2.6 } }, Transp = { { 0, 0.3 }, { 1, 1 } }, Rot = { -180, 180 }, Grid = Enum.ParticleFlipbookLayout.Grid4x4 },
+}
+
+-- Attaque chargée relâchée : onde de choc plate, débris, poussière, gros éclair (taille × charge).
+local HEAVY_LAYERS: { Layer } = {
+	{ Texture = 8133065785, Count = 1, Life = { 0.4 }, Color = BLACK, ZO = 0, Size = { { 0, 0 }, { 0.2, 7 }, { 1, 8 } }, Transp = SNAP_TRANSP, Rot = { -180, 180 } },
+	{ Texture = 130296383221950, Count = 1, Life = { 0.14 }, LE = 1, Bri = 5, ZO = 5, Size = { { 0, 8 }, { 1, 3 } } },
+	{ Texture = 15667561065, Count = 1, Life = { 0.45 }, LE = 0.5, Bri = 3, ZO = 2, Orient = Enum.ParticleOrientation.VelocityPerpendicular,
+		Size = { { 0, 1 }, { 1, 10 } }, Grid = Enum.ParticleFlipbookLayout.Grid4x4 },
+	{ Texture = 13460763338, Count = 1, Life = { 0.6 }, LE = 0.4, ZO = 1, Orient = Enum.ParticleOrientation.VelocityPerpendicular,
+		Size = { { 0, 2 }, { 1, 13 } }, Transp = { { 0, 0.3 }, { 1, 1 } } },
+	{ Texture = 15072761142, Count = 8, Life = { 0.5, 0.8 }, Color = DUST, ZO = 0, Speed = { 8, 14 }, Spread = 85, Drag = 8,
+		Size = { { 0, 1.2 }, { 1, 3.6 } }, Transp = { { 0, 0.2 }, { 1, 1 } }, Rot = { -180, 180 }, Grid = Enum.ParticleFlipbookLayout.Grid4x4 },
+	{ Texture = 9556807995, Count = 10, Life = { 0.5, 0.9 }, Color = Color3.fromRGB(96, 72, 48), ZO = 1, Speed = { 14, 22 }, Spread = 45, Accel = Vector3.new(0, -60, 0),
+		Size = { { 0, 0.45 }, { 1, 0.3 } }, Rot = { -360, 360 }, RotSpeed = { -300, 300 } },
+}
+
+-- Esquive : traînée de vent + specks ; esquive parfaite : éclair blanc + croissants (moment "flash").
+local DODGE_LAYERS: { Layer } = {
+	{ Texture = 12506449597, Count = 3, Life = { 0.25 }, Color = WHITE, ZO = 1, Speed = { 0.01 }, Spread = 30,
+		Orient = Enum.ParticleOrientation.VelocityPerpendicular, Rot = { -360, 360 }, RotSpeed = { 300 }, Size = { { 0, 0.6 }, { 1, 2.4 } }, Transp = { { 0, 0.3 }, { 1, 1 } } },
+	{ Texture = 16718212610, Count = 10, Life = { 0.3, 0.5 }, Color = WHITE, LE = 0.4, ZO = 1, Speed = { 3, 6 }, Spread = 180, Drag = 6, Size = { { 0, 0.15 }, { 1, 0 } } },
+}
+local PERFECT_DODGE_LAYERS: { Layer } = {
+	{ Texture = 8133065785, Count = 1, Life = { 0.3 }, Color = BLACK, ZO = 0, Size = { { 0, 0 }, { 0.2, 5 }, { 1, 5.5 } }, Transp = SNAP_TRANSP },
+	{ Texture = 15753396972, Count = 1, Life = { 0.15 }, LE = 1, Bri = 6, ZO = 4, Size = { { 0, 6 }, { 1, 2 } }, Rot = { -20, 20 } },
+	{ Texture = 12506449597, Count = 4, Life = { 0.3 }, Color = WHITE, ZO = 2, Speed = { 0.01 }, Spread = 180,
+		Orient = Enum.ParticleOrientation.VelocityPerpendicular, Rot = { -360, 360 }, RotSpeed = { 400 }, Size = { { 0, 1 }, { 1, 4 } } },
+}
+
+-- Transformation homme-insecte : disque sombre, double éclair, onde au sol, gerbe d'étincelles
+-- qui montent (teinte de l'espèce), poussière d'énergie tout autour, croissants de vent.
+local TRANSFORM_LAYERS: { Layer } = {
+	{ Texture = 8133065785, Count = 1, Life = { 0.4 }, Color = BLACK, ZO = 0, Size = { { 0, 0 }, { 0.2, 5 }, { 1, 6 } }, Transp = SNAP_TRANSP, Rot = { -180, 180 } },
+	{ Texture = 130296383221950, Count = 2, Life = { 0.15 }, LE = 1, Bri = 5, ZO = 4, Size = { { 0, 7 }, { 1, 2 } }, Rot = { -45, 45 } },
+	{ Texture = 15667561065, Count = 1, Life = { 0.5 }, LE = 0.5, Bri = 3, ZO = 2, Orient = Enum.ParticleOrientation.VelocityPerpendicular,
+		Size = { { 0, 1 }, { 1, 9 } }, Grid = Enum.ParticleFlipbookLayout.Grid4x4 },
+	{ Texture = 16924383752, Count = 18, Life = { 0.4, 0.7 }, LE = 0.6, Bri = 5, ZO = 3, Speed = { 14, 24 }, Spread = 35, Drag = 6,
+		Orient = Enum.ParticleOrientation.VelocityParallel, Rot = { 90 }, Size = { { 0, 0 }, { 0.2, 0.08 }, { 1, 0.8 } } },
+	{ Texture = 16718212610, Count = 24, Life = { 0.6, 1 }, LE = 0.4, ZO = 1, Speed = { 4, 9 }, Spread = 180, Drag = 4, Accel = Vector3.new(0, 6, 0),
+		Size = { { 0, 0.2 }, { 1, 0 } } },
+	{ Texture = 12506449597, Count = 4, Life = { 0.35 }, Color = WHITE, ZO = 2, Speed = { 0.01 }, Spread = 180, Delay = 0.05,
+		Orient = Enum.ParticleOrientation.VelocityPerpendicular, Rot = { -360, 360 }, RotSpeed = { 300 }, Size = { { 0, 1 }, { 1, 4.5 } }, Transp = { { 0, 0.2 }, { 1, 1 } } },
+}
+
 -- Base orientée : l'axe +Y (direction des émetteurs) pointe vers `direction`.
 local function aimed(position: Vector3, direction: Vector3): CFrame
 	if direction.Magnitude < 0.01 then
@@ -883,6 +948,131 @@ local function onLocalBite()
 	SfxController.Play("Snap")
 end
 
+-- Morsure enchaînée : croissant qui tourne à chaque coup du combo ; le coup final (3e, ou 4e en
+-- homme-insecte) ou un contre explose.
+local COMBO_TINTS = { Color3.fromRGB(255, 214, 150), Color3.fromRGB(255, 176, 32), Color3.fromRGB(255, 70, 40) }
+local COMBO_TILTS = { math.rad(35), math.rad(-35), math.rad(90), math.rad(-60) }
+local function onCombo(attacker: unknown, step: unknown, at: unknown, counter: unknown)
+	local model = asModel(attacker)
+	local root = model and modelRoot(model)
+	if not model or not root or typeof(step) ~= "number" or typeof(at) ~= "Vector3" or not nearCamera(at :: Vector3) then
+		return
+	end
+	-- Longueur du combo : 4 coups pour un homme-insecte (CombatService.HYBRID_COMBO_MULTIPLIERS).
+	local owner = Players:GetPlayerFromCharacter(model)
+	local finalStep = if owner and owner:GetAttribute("Transformed") == true then 4 else 3
+	local index = math.clamp(math.floor(step :: number), 1, finalStep)
+	local finisher = index == finalStep
+	local tint = if finisher then COMBO_TINTS[3] else COMBO_TINTS[math.min(index, 2)]
+	local target = at :: Vector3
+	local forward = target - root.Position
+	local scale = math.clamp(model:GetScale(), 0.6, 4)
+	-- Plan de l'arc : incliné d'un coup à l'autre (droite, gauche, vertical...) comme un vrai combo.
+	local base = aimed(target, forward)
+	burst(base * CFrame.Angles(0, COMBO_TILTS[index], 0), scale, tint, SLASH_LAYERS)
+	if finisher or counter == true then
+		burst(CFrame.new(target), scale, if counter == true then WHITE else COMBO_TINTS[3], FINISHER_LAYERS)
+		SfxController.Play("Slam", target)
+	end
+end
+
+-- Transformation homme-insecte (entering = true) ou retour à la forme insecte (false).
+-- Payload serveur (TransformService) : (personnage, couleur de l'espèce, entering).
+local function onTransform(target: unknown, color: unknown, entering: unknown)
+	local model = asModel(target)
+	local root = model and modelRoot(model)
+	if not model or not root or not nearCamera(root.Position) then
+		return
+	end
+	local tint = if typeof(color) == "Color3" then color :: Color3 else WHITE
+	local scale = math.clamp(model:GetScale(), 0.6, 4)
+	local position = root.Position
+	if entering == true then
+		burst(CFrame.new(position), scale, tint, TRANSFORM_LAYERS)
+		burst(CFrame.new(groundAt(position, model) + Vector3.new(0, 0.3, 0)), scale, tint, FINISHER_LAYERS)
+		flash(position, tint, 6 * scale, 0.05)
+		SfxController.Play("Transform", position)
+	else
+		burst(CFrame.new(position), scale, tint, FLASH_LAYERS)
+		flash(position, tint, 3.5 * scale, 0)
+		SfxController.Play("Evolve", position)
+	end
+	flashHighlight(model)
+	if model == player.Character then
+		cameraPunch() -- la secousse vient du serveur (CameraShake), ici le coup de FOV
+	end
+end
+
+local function onHeavy(at: unknown, charge: unknown, _look: unknown, _caster: unknown)
+	if typeof(at) ~= "Vector3" or typeof(charge) ~= "number" or not nearCamera(at :: Vector3) then
+		return
+	end
+	local ground = groundAt(at :: Vector3, nil)
+	local scale = 0.8 + 0.7 * math.clamp(charge :: number, 0, 1)
+	burst(CFrame.new(ground + Vector3.new(0, 0.3, 0)), scale, Color3.fromRGB(255, 150, 40), HEAVY_LAYERS)
+	SfxController.Play("Slam", ground)
+	SfxController.Play("Power", ground)
+end
+
+local function onDodge(target: unknown, perfect: unknown)
+	local model = asModel(target)
+	local root = model and modelRoot(model)
+	if not model or not root or not nearCamera(root.Position) then
+		return
+	end
+	local scale = math.clamp(model:GetScale(), 0.6, 4)
+	if perfect == true then
+		burst(CFrame.new(root.Position), scale, WHITE, PERFECT_DODGE_LAYERS)
+		SfxController.Play("Evolve", root.Position)
+		if model == player.Character then
+			showNumber(root, "ESQUIVE !", Color3.fromRGB(160, 230, 255), true)
+		end
+	else
+		burst(CFrame.new(root.Position), scale, WHITE, DODGE_LAYERS)
+		SfxController.Play("Whoosh", root.Position)
+	end
+end
+
+-- Aura de charge (attribut "Charging" posé par le serveur) : étincelles qui montent + lueur.
+local chargeAuras: { [Model]: ParticleEmitter } = {}
+local function watchCharging(model: Model)
+	local function refresh()
+		local charging = model:GetAttribute("Charging") == true
+		local existing = chargeAuras[model]
+		if charging and not existing then
+			local root = modelRoot(model)
+			if not root then
+				return
+			end
+			local emitter = Instance.new("ParticleEmitter")
+			emitter.Texture = "rbxassetid://16924383752"
+			emitter.Color = ColorSequence.new(Color3.fromRGB(255, 170, 50))
+			emitter.LightInfluence = 0
+			emitter.LightEmission = 0.6
+			emitter.Brightness = 3
+			emitter.Rate = 40
+			emitter.Lifetime = NumberRange.new(0.25, 0.4)
+			emitter.Speed = NumberRange.new(6, 10)
+			emitter.SpreadAngle = Vector2.new(25, 25)
+			emitter.Orientation = Enum.ParticleOrientation.VelocityParallel
+			emitter.Rotation = NumberRange.new(90)
+			local scale = math.clamp(model:GetScale(), 0.6, 4)
+			emitter.Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(0.2, 0.08 * scale), NumberSequenceKeypoint.new(1, 0.6 * scale) })
+			emitter.Parent = root
+			chargeAuras[model] = emitter
+			SfxController.Play("Power", root.Position)
+		elseif not charging and existing then
+			chargeAuras[model] = nil
+			existing.Enabled = false
+			Debris:AddItem(existing, 0.5)
+		end
+	end
+	model:GetAttributeChangedSignal("Charging"):Connect(refresh)
+	model.Destroying:Connect(function()
+		chargeAuras[model] = nil
+	end)
+end
+
 local function dispatch(kind: unknown, a: unknown, b: unknown, c: unknown, d: unknown)
 	if kind == "Hit" then
 		onHit(a, b, c, d)
@@ -898,8 +1088,16 @@ local function dispatch(kind: unknown, a: unknown, b: unknown, c: unknown, d: un
 		onWeb(a)
 	elseif kind == "Silk" then
 		onSilk(a, b, c, d)
+	elseif kind == "Combo" then
+		onCombo(a, b, c, d)
+	elseif kind == "Heavy" then
+		onHeavy(a, b, c, d)
+	elseif kind == "Dodge" then
+		onDodge(a, b)
 	elseif kind == "Status" then
 		onStatus(a, b, c)
+	elseif kind == "Transform" then
+		onTransform(a, b, c)
 	end
 end
 
@@ -935,6 +1133,18 @@ function CombatFxController.Start()
 		end
 	end)
 	AbilityController.LocalBite.Event:Connect(onLocalBite)
+
+	-- Aura de charge : sur tous les personnages joueurs (présents et à venir).
+	local function watchPlayer(other: Player)
+		other.CharacterAdded:Connect(watchCharging)
+		if other.Character then
+			watchCharging(other.Character)
+		end
+	end
+	Players.PlayerAdded:Connect(watchPlayer)
+	for _, other in ipairs(Players:GetPlayers()) do
+		watchPlayer(other)
+	end
 
 	-- Toiles d'araignée (posées avant ou après notre arrivée) : tissées localement.
 	CollectionService:GetInstanceAddedSignal("SpiderWeb"):Connect(function(instance)

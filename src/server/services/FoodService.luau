@@ -30,6 +30,7 @@ local EAT_KEY = Enum.KeyCode.G
 local CARRY_KEY = Enum.KeyCode.T
 local PROMPT_DISTANCE = 9
 local SERVER_DISTANCE_TOLERANCE = 8 -- marge pour la latence / l'échelle du personnage
+local GIANT_PROMPT_DISTANCE = 40 -- invites d'une carcasse géante
 local DRINK_VALUE = 35
 local CARCASS_BITE = 20
 local BITE_XP = 2
@@ -45,6 +46,11 @@ local REGROW_STEPS = 5
 local REGROW_STEP_SECONDS = 0.08
 local NIBBLE_FX_SECONDS = 0.25
 local WATER_FX_COLOR = Color3.fromRGB(150, 200, 240)
+-- Viande portée qui se gâte (façon ARK) : fraîche -> putride -> pourrie (perdue).
+local CARRIED_SPOIL_SECONDS = 120
+local CARRIED_ROT_SECONDS = 120
+local SPOILED_VALUE_FACTOR = 0.5
+local ROT_COLOR = Color3.fromRGB(85, 95, 50)
 
 local FOOD_DISPLAY_NAMES: { [string]: string } = {
 	Feuille = "Feuille",
@@ -278,15 +284,74 @@ end
 -- Transport vers le nid
 -- ============================================================
 
-local function attachCarriedVisual(player: Player, color: Color3)
+-- Ordre de découpage : les extrémités d'abord, le gros du corps en dernier.
+local TEAR_ORDER = { "Leg", "Antenna", "Claw", "Jaw", "Wing", "Elytron", "Tail", "Segment", "Abdomen" }
+
+-- Arrache un vrai membre (toutes ses pièces) d'une carcasse d'insecte. nil = rien à arracher.
+local function tearPiece(carcass: Model, anchor: BasePart): Model?
+	if carcass:GetAttribute("IsGiantAnimal") == true then
+		return nil -- festin Kaiju partagé : il doit durer jusqu'au squelette
+	end
+	local groups: { [string]: { BasePart } } = {}
+	for _, descendant in ipairs(carcass:GetDescendants()) do
+		local key = descendant:GetAttribute("Piece")
+		if descendant:IsA("BasePart") and descendant ~= anchor and type(key) == "string" then
+			groups[key] = groups[key] or {}
+			table.insert(groups[key], descendant)
+		end
+	end
+	for _, kind in ipairs(TEAR_ORDER) do
+		for key, parts in pairs(groups) do
+			if string.sub(key, 1, #kind + 1) == kind .. "_" then
+				local piece = Instance.new("Model")
+				piece.Name = "Morceau"
+				for _, part in ipairs(parts) do
+					part.Parent = piece
+				end
+				return piece
+			end
+		end
+	end
+	return nil
+end
+
+local function attachCarriedVisual(player: Player, color: Color3, piece: Model?)
 	local character = player.Character
 	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
 	if not character or not root then
+		if piece then
+			piece:Destroy()
+		end
 		return
 	end
 	local existing = character:FindFirstChild("CarriedFoodVisual")
 	if existing then
 		existing:Destroy()
+	end
+	if piece then
+		-- Le membre arraché est porté dans les mandibules, orientation d'origine conservée.
+		local box, size = piece:GetBoundingBox()
+		piece.Name = "CarriedFoodVisual"
+		piece:SetAttribute("KeepVisible", true)
+		piece.WorldPivot = CFrame.new(box.Position)
+		local reach = 2.2 * character:GetScale() + size.Magnitude * 0.3
+		piece:PivotTo(CFrame.new((root.CFrame * CFrame.new(0, 0.2, -reach)).Position))
+		for _, part in ipairs(piece:GetChildren()) do
+			if part:IsA("BasePart") then
+				part:SetAttribute("KeepVisible", true) -- sinon masqué comme une pièce d'avatar
+				part.Anchored = false
+				part.CanCollide = false
+				part.CanQuery = false
+				part.CanTouch = false
+				part.Massless = true
+				local weld = Instance.new("WeldConstraint")
+				weld.Part0 = root
+				weld.Part1 = part
+				weld.Parent = part
+			end
+		end
+		piece.Parent = character
+		return
 	end
 	local ball = Instance.new("Part")
 	ball.Name = "CarriedFoodVisual"
@@ -310,6 +375,7 @@ end
 local function clearCarried(player: Player)
 	player:SetAttribute("CarriedFood", nil)
 	player:SetAttribute("CarriedFoodType", nil)
+	player:SetAttribute("CarriedSince", nil)
 	local character = player.Character
 	local visual = character and character:FindFirstChild("CarriedFoodVisual")
 	if visual then
@@ -317,7 +383,48 @@ local function clearCarried(player: Player)
 	end
 end
 
-local function startCarrying(player: Player, foodType: string, value: number, color: Color3): boolean
+-- Le jeton CarriedSince invalide les minuteries d'une charge déjà déposée, perdue ou remplacée.
+local function scheduleSpoil(player: Player)
+	local since = os.clock()
+	player:SetAttribute("CarriedSince", since)
+	local function stillCarried(): boolean
+		return player.Parent ~= nil and player:GetAttribute("CarriedSince") == since and player:GetAttribute("CarriedFood") ~= nil
+	end
+	local fresh = player:GetAttribute("CarriedFoodType") == "CarcasseFraiche"
+	task.delay(if fresh then CARRIED_SPOIL_SECONDS else 0, function()
+		if not stillCarried() then
+			return
+		end
+		if fresh then
+			player:SetAttribute("CarriedFoodType", "CarcassePutride")
+			-- Ramené au barème putride puis diminué : laisser pourrir ne doit jamais rapporter plus que découper frais.
+			local fraiche = FoodData.Get("CarcasseFraiche")
+			local putride = FoodData.Get("CarcassePutride")
+			local ratio = if fraiche and putride then putride.NutritionValue / fraiche.NutritionValue else 1
+			player:SetAttribute("CarriedFood", ((player:GetAttribute("CarriedFood") :: number?) or 0) * ratio * SPOILED_VALUE_FACTOR)
+			local visual = player.Character and player.Character:FindFirstChild("CarriedFoodVisual")
+			if visual then
+				for _, part in ipairs(visual:GetDescendants()) do
+					if part:IsA("BasePart") then
+						part.Color = part.Color:Lerp(ROT_COLOR, 0.6)
+					end
+				end
+				if visual:IsA("BasePart") then
+					visual.Color = visual.Color:Lerp(ROT_COLOR, 0.6)
+				end
+			end
+			notify(player, "Votre viande commence à pourrir : rapportez-la vite au nid !", "warning")
+		end
+		task.delay(CARRIED_ROT_SECONDS, function()
+			if stillCarried() then
+				clearCarried(player)
+				notify(player, "Votre viande a pourri : elle est perdue.", "warning")
+			end
+		end)
+	end)
+end
+
+local function startCarrying(player: Player, foodType: string, value: number, color: Color3, tear: (() -> Model?)?): boolean
 	if player:GetAttribute("Stage") ~= "Adulte" then
 		notify(player, "Seuls les adultes peuvent transporter de la nourriture.", "warning")
 		return false
@@ -336,8 +443,12 @@ local function startCarrying(player: Player, foodType: string, value: number, co
 		value *= 2
 	end
 	player:SetAttribute("CarriedFood", value)
+	player:SetAttribute("CarriedSince", nil) -- toute nouvelle charge invalide les minuteries de pourrissement précédentes
 	player:SetAttribute("CarriedFoodType", foodType)
-	attachCarriedVisual(player, color)
+	attachCarriedVisual(player, color, if tear then tear() else nil)
+	if foodType == "CarcasseFraiche" or foodType == "CarcassePutride" then
+		scheduleSpoil(player)
+	end
 	notify(player, "Rapportez " .. (FOOD_DISPLAY_NAMES[foodType] or foodType) .. " au nid !", "info")
 	return true
 end
@@ -504,7 +615,9 @@ local function onEatCarcass(player: Player, carcass: Model, anchor: BasePart, ca
 	local root = getActiveRoot(player)
 	if not root or not isInRange(root, anchor) then
 		-- Carcasse géante : la distance au point d'ancrage peut être grande, on tolère la taille du modèle.
-		if not root or (root.Position - anchor.Position).Magnitude > PROMPT_DISTANCE + carcass:GetExtentsSize().Magnitude / 2 then
+		-- Portée fixe (celle de l'invite) : la carcasse rétrécit en pourrissant, pas la portée affichée.
+		local reach = if carcass:GetAttribute("IsGiantAnimal") == true then GIANT_PROMPT_DISTANCE else PROMPT_DISTANCE + carcass:GetExtentsSize().Magnitude / 2
+		if not root or (root.Position - anchor.Position).Magnitude > reach + SERVER_DISTANCE_TOLERANCE then
 			return
 		end
 	end
@@ -534,10 +647,18 @@ local function onEatCarcass(player: Player, carcass: Model, anchor: BasePart, ca
 	end
 
 	if carry then
-		if not startCarrying(player, foodType, nutrition, Color3.fromRGB(150, 40, 40)) then
+		local function tear(): Model?
+			return tearPiece(carcass, anchor)
+		end
+		if not startCarrying(player, foodType, nutrition, Color3.fromRGB(150, 40, 40), tear) then
 			return
 		end
 	else
+		-- Chaque bouchée arrache et engloutit un vrai membre : la carcasse se démembre.
+		local eaten = tearPiece(carcass, anchor)
+		if eaten then
+			eaten:Destroy()
+		end
 		feed(player, nutrition * (if sickening then 0.5 else 1))
 		if sickening and player.Character then
 			StatusEffectService.Apply(player.Character, "Poison", 6, 0.4)
@@ -569,8 +690,8 @@ local function setupCarcass(instance: Instance)
 		local carryPrompt = makePrompt(anchor, "CarryPrompt", "Découper un morceau", objectText, CARRY_KEY, Enum.KeyCode.ButtonR1)
 		carryPrompt.UIOffset = Vector2.new(0, 60)
 		if isGiant then
-			eatPrompt.MaxActivationDistance = 40
-			carryPrompt.MaxActivationDistance = 40
+			eatPrompt.MaxActivationDistance = GIANT_PROMPT_DISTANCE
+			carryPrompt.MaxActivationDistance = GIANT_PROMPT_DISTANCE
 		end
 		eatPrompt.Triggered:Connect(function(player)
 			onEatCarcass(player, carcass, anchor, false)

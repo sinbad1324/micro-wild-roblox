@@ -9,6 +9,7 @@ local Players = game:GetService("Players")
 
 local UiTheme = require(script.Parent.UiTheme)
 local SfxController = require(script.Parent.Parent.controllers.SfxController)
+local MasteryQuests = require(game:GetService("ReplicatedStorage").shared.MasteryQuests)
 
 local QuestTrackerView = {}
 
@@ -134,6 +135,38 @@ function QuestTrackerView.Mount()
 		player:GetAttributeChangedSignal(attribute):Connect(refresh)
 	end
 	player:GetAttributeChangedSignal("DailyStreak"):Connect(refreshHeader)
+
+	-- Quête de maîtrise en cours (permanente, ProgressionService) sous les défis.
+	local mastery = UiTheme.Label(panel, Enum.Font.GothamBold, 12, Colors.Gold)
+	mastery.LayoutOrder = 100
+	mastery.Size = UDim2.new(1, 0, 0, 0)
+	mastery.AutomaticSize = Enum.AutomaticSize.Y
+	mastery.TextWrapped = true
+	local lastRank = player:GetAttribute("MasteryRank")
+	local function refreshMastery()
+		local rank = player:GetAttribute("MasteryRank")
+		if type(rank) ~= "number" then
+			mastery.Text = ""
+			return
+		end
+		local quest = MasteryQuests.LIST[rank + 1]
+		if not quest then
+			mastery.Text = string.format("🏅 Maîtrise %d/%d : LÉGENDE accomplie !", rank, #MasteryQuests.LIST)
+		else
+			local raw = player:GetAttribute("MasteryProgress")
+			local value, goal = MasteryQuests.Display(quest, if type(raw) == "number" then raw else 0)
+			mastery.Text = string.format("🏅 Maîtrise %d/%d : %s (%d/%d)\n   → %s", rank, #MasteryQuests.LIST, quest.Text, value, goal, quest.Reward)
+		end
+		if type(lastRank) == "number" and rank > lastRank then
+			SfxController.Play("Chest")
+			UiTheme.Pop(mastery, 1.3, 0.35)
+		end
+		lastRank = rank
+	end
+	for _, attribute in ipairs({ "MasteryRank", "MasteryProgress" }) do
+		player:GetAttributeChangedSignal(attribute):Connect(refreshMastery)
+	end
+	refreshMastery()
 	refresh()
 end
 

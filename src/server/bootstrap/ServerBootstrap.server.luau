@@ -27,6 +27,7 @@ local WildInsectService = require(services.WildInsectService)
 local NestBuildingService = require(services.NestBuildingService)
 local QuestService = require(services.QuestService)
 local CombatService = require(services.CombatService)
+local TransformService = require(services.TransformService)
 local DigService = require(services.DigService)
 local AnimalService = require(services.AnimalService)
 local SeasonVisualService = require(services.SeasonVisualService)
@@ -81,6 +82,8 @@ end
 CombatService.EvolutionPointsHook = ProgressionService.AddEvolutionPoints
 CombatService.ReleaseAnimalHoldHook = AnimalService.ReleaseHold
 start("CombatService", CombatService.Start)
+-- Forme homme-insecte : après CombatService (limiteur de requêtes, état des prises).
+start("TransformService", TransformService.Start)
 start("DigService", DigService.Start)
 start("AnimalService", AnimalService.Start)
 start("SeasonVisualService", SeasonVisualService.Start)

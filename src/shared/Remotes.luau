@@ -16,6 +16,9 @@ export type RemoteEventName =
 	| "RequestGrabEscape" -- (): QTE mash pendant qu'on est agrippé
 	| "RequestDig" -- (targetPosition: Vector3, strength: number 1..3)
 	| "RequestBoost" -- (active: boolean): boost de vitesse maintenu (marche, vol, nage)
+	| "RequestHeavy" -- ("Start" | "Release") : attaque chargée (X maintenu)
+	| "RequestDodge" -- () : esquive (i-frames serveur, déplacement client)
+	| "RequestTransform" -- () : forme homme-insecte (ou retour anticipé à la forme insecte), validée par TransformService
 	| "RequestEvolutionChoice" -- (traitId: string) : trait de branche choisi (niveaux 5/10/15)
 	| "RequestCreateNest" -- (at: Vector3?) : fonder sa maison à ses pieds ou au point déclaré
 	| "RequestJoinNest" -- (motherUserId: number)
@@ -40,6 +43,8 @@ export type RemoteEventName =
 	--   "Web"    (web: BasePart)  -- obsolète : les toiles sont tissées via le tag "SpiderWeb"
 	--   "Silk"   (from: Vector3, to: Vector3, travelSeconds: number, caster: Model?): fil de soie lancé
 	--   "Status" (victim: Model, status: string, duration: number)
+	--   "Transform" (character: Model, color: Color3, entering: boolean) : passage en homme-insecte
+	--              (entering = vrai) ou retour à la forme insecte (faux)
 	| "CombatFx"
 
 local Remotes = {}
@@ -57,6 +62,9 @@ Remotes.EventNames = {
 	"RequestNestBuild",
 	"RequestCreateNest",
 	"RequestEvolutionChoice",
+	"RequestHeavy",
+	"RequestDodge",
+	"RequestTransform",
 	"RequestJoinNest",
 	"RequestLeaveNest",
 	"RequestSelectSpecies",

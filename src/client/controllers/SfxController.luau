@@ -19,6 +19,10 @@ local SfxController = {}
 local S = "rbxasset://sounds/"
 type Layer = { Id: string, Volume: number, Speed: number, Start: number?, Length: number?, Delay: number? }
 
+-- Son de la transformation homme-insecte : mettre "rbxassetid://<id>" pour utiliser votre propre
+-- son (sinon, superposition de sons intégrés ci-dessous).
+local CUSTOM_TRANSFORM_SOUND: string? = nil
+
 -- Chaque effet = 1 à 4 couches ; ±8 % de hauteur aléatoire à chaque lecture (pas de répétition sèche).
 local SOUNDS: { [string]: { Layer } } = {
 	-- Combat
@@ -81,6 +85,15 @@ local SOUNDS: { [string]: { Layer } } = {
 		{ Id = S .. "volume_slider.ogg", Volume = 0.45, Speed = 1, Delay = 0.12 },
 		{ Id = S .. "volume_slider.ogg", Volume = 0.45, Speed = 1.5, Delay = 0.24 },
 	},
+	-- Transformation homme-insecte : souffle grave + choc + arpège montant.
+	Transform = if CUSTOM_TRANSFORM_SOUND
+		then { { Id = CUSTOM_TRANSFORM_SOUND, Volume = 0.7, Speed = 1 } }
+		else {
+			{ Id = S .. "action_falling.ogg", Volume = 0.45, Speed = 0.7, Length = 0.6 },
+			{ Id = S .. "impact_explosion_03.mp3", Volume = 0.5, Speed = 1.1, Length = 0.7, Delay = 0.15 },
+			{ Id = S .. "volume_slider.ogg", Volume = 0.45, Speed = 0.75, Delay = 0.2 },
+			{ Id = S .. "volume_slider.ogg", Volume = 0.5, Speed = 1.5, Delay = 0.34 },
+		},
 	Click = { { Id = S .. "volume_slider.ogg", Volume = 0.3, Speed = 1.2 } },
 	Build = { -- pose d'un bloc / d'une pièce
 		{ Id = S .. "action_jump_land.mp3", Volume = 0.6, Speed = 1.1 },

@@ -22,6 +22,14 @@ local PUTREFACTION_SECONDS = 300 -- cumulés: 180+300 = 8 min
 local ADVANCED_SECONDS = 240 -- cumulés: 8min+240 = 12 min
 local SKELETON_LIFETIME_SECONDS = 360 -- reste comme abri ~6 min de plus avant de s'effriter
 
+-- Décomposition continue (façon ARK) : la carcasse s'affaisse peu à peu dès la mort.
+local DECAY_TICK_SECONDS = 10
+local SHRIVEL_FRACTION = 0.4 -- taille perdue à la fin du pourrissement
+local FLIES_AFTER_SECONDS = 45
+-- Fin de vie : le squelette s'effrite en fondu au lieu de disparaître d'un coup.
+local CRUMBLE_STEPS = 8
+local CRUMBLE_STEP_SECONDS = 0.75
+
 -- Changement de couleur adouci : quelques paliers espacés (pas de tween serveur image par image).
 local COLOR_EASE_STEPS = 6
 local COLOR_EASE_STEP_SECONDS = 1.5
@@ -160,6 +168,71 @@ local function addOdorCloud(parent: BasePart)
 	emitter.Parent = attachment
 end
 
+local function addFlies(parent: BasePart)
+	local attachment = Instance.new("Attachment")
+	attachment.Name = "FliesAttachment"
+	attachment.Parent = parent
+
+	local emitter = Instance.new("ParticleEmitter")
+	emitter.Name = "Flies"
+	emitter.Color = ColorSequence.new(Color3.fromRGB(20, 20, 20))
+	emitter.LightInfluence = 1
+	emitter.Lifetime = NumberRange.new(1.5, 2.5)
+	emitter.Rate = 5
+	emitter.Speed = NumberRange.new(1, 3)
+	emitter.SpreadAngle = Vector2.new(180, 180)
+	emitter.Acceleration = Vector3.new(0, 0.5, 0)
+	emitter.RotSpeed = NumberRange.new(-300, 300)
+	emitter.Size = NumberSequence.new(0.12)
+	emitter.Transparency = NumberSequence.new(0, 1)
+	emitter.Parent = attachment
+end
+
+-- Affaissement progressif (pivot au sol) + mouches : la décomposition se voit dès la première minute.
+local function startDecay(model: Model)
+	local box, size = model:GetBoundingBox()
+	model.WorldPivot = CFrame.new(box.Position - Vector3.new(0, size.Y / 2, 0))
+	local baseScale = model:GetScale()
+	local total = FRESH_SECONDS + PUTREFACTION_SECONDS + ADVANCED_SECONDS
+	task.spawn(function()
+		local elapsed = 0
+		local hasFlies = false
+		while elapsed < total do
+			task.wait(DECAY_TICK_SECONDS)
+			if not model.Parent then
+				return
+			end
+			elapsed += DECAY_TICK_SECONDS
+			model:ScaleTo(baseScale * (1 - SHRIVEL_FRACTION * math.min(elapsed / total, 1)))
+			if not hasFlies and elapsed >= FLIES_AFTER_SECONDS and model.PrimaryPart then
+				hasFlies = true
+				addFlies(model.PrimaryPart)
+			end
+		end
+	end)
+end
+
+local function crumble(model: Model)
+	for _, descendant in ipairs(model:GetDescendants()) do
+		if descendant:IsA("ParticleEmitter") then
+			descendant.Enabled = false
+		end
+	end
+	for step = 1, CRUMBLE_STEPS do
+		if not model.Parent then
+			return
+		end
+		local t = step / CRUMBLE_STEPS
+		for _, descendant in ipairs(model:GetDescendants()) do
+			if descendant:IsA("BasePart") then
+				descendant.Transparency = math.max(descendant.Transparency, t)
+			end
+		end
+		task.wait(CRUMBLE_STEP_SECONDS)
+	end
+	model:Destroy()
+end
+
 function CarcassService.SpawnCarcassFor(
 	position: Vector3,
 	ownerName: string,
@@ -201,6 +274,7 @@ function CarcassService.SpawnCarcassFor(
 	model:SetAttribute("MeatLeft", if isGiantAnimal then 2500 else math.floor(60 * math.max(scale, 0.5)))
 	CollectionService:AddTag(model, "Carcass")
 	model.Parent = getCarcassesFolder()
+	startDecay(model)
 
 	if isGiantAnimal then
 		local kaijuEvent = Remotes.Get("KaijuFeastEvent")
@@ -255,9 +329,7 @@ function CarcassService.SpawnCarcassFor(
 		easeColors(model, Color3.fromRGB(225, 220, 205), 1, Enum.Material.Limestone)
 
 		task.wait(SKELETON_LIFETIME_SECONDS)
-		if model.Parent then
-			model:Destroy()
-		end
+		crumble(model)
 	end)
 
 	return model

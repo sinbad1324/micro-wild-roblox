@@ -18,7 +18,7 @@ local UserInputService = game:GetService("UserInputService")
 
 local AbilityCatalog = require(ReplicatedStorage.shared.AbilityCatalog)
 local AimUtil = require(ReplicatedStorage.shared.AimUtil)
-local InsectData = require(ReplicatedStorage.shared.InsectData)
+local InsectForms = require(ReplicatedStorage.shared.InsectForms)
 local Remotes = require(ReplicatedStorage.shared.Remotes)
 
 local AbilityController = {}
@@ -33,9 +33,14 @@ local DIG_REPEAT_SECONDS = 0.12
 local DIG_REACH = 8 -- doit rester sous MAX_REACH (DigService)
 local DIG_STRENGTH_COUNT = 3
 local MAX_MOTION_SPEED = 140
+local DODGE_SPEED = 58
+local DODGE_COOLDOWN = 1.2 -- CombatService.DODGE_COOLDOWN
+local dodgeReadyAt = 0
 -- Doivent rester alignés sur GameConstants.BITE_RANGE / BITE_COOLDOWN (serveur, non répliqué).
 local BITE_RANGE = 7
 local BITE_COOLDOWN = 0.8
+local HYBRID_BITE_COOLDOWN_FACTOR = 0.8 -- CombatService.HYBRID_BITE_COOLDOWN_FACTOR
+local TRANSFORM_TOUCH_POSITION = UDim2.new(1, -290, 1, -290)
 local BITE_CONE_COS = math.cos(math.rad(60))
 local BITE_NUDGE_SPEED = 16
 local BUFFER_WINDOW = 0.35 -- un appui fait moins de 0.35 s avant la fin de la recharge est rejoué
@@ -83,7 +88,11 @@ local function abilityAim(root: BasePart): Vector3?
 	return (AimUtil.Point(camera, root.Position, AIM_DISTANCE, abilityAimParams))
 end
 
-local cooldownEnds: { [string]: number } = {} -- par slot, horloge locale
+-- Recharges par slot (horloge locale), une table par forme : le serveur indexe ses recharges par
+-- id de pouvoir, donc celles de la forme insecte courent toujours pendant la forme hybride.
+local insectCooldowns: { [string]: number } = {}
+local hybridCooldowns: { [string]: number } = {}
+local cooldownEnds: { [string]: number } = if player:GetAttribute("Transformed") == true then hybridCooldowns else insectCooldowns
 local buffered: { [string]: boolean } = {}
 local lungePredictedAt = 0
 local targetHighlight: Highlight? = nil
@@ -112,18 +121,10 @@ local function canBite(): boolean
 	return stage == "Adulte" or stage == "Larve" or stage == "Mue"
 end
 
+-- Pouvoir de la forme active (insecte ou homme-insecte) : même recherche que CombatService.
 local function abilityForSlot(slot: string): AbilityCatalog.AbilityDefinition?
-	local species = InsectData[(player:GetAttribute("Species") :: string?) or ""]
-	if not species then
-		return nil
-	end
-	for _, id in ipairs(species.Abilities) do
-		local definition = AbilityCatalog[id]
-		if definition and definition.Slot == slot then
-			return definition
-		end
-	end
-	return nil
+	local _, definition = InsectForms.FindForSlot(InsectForms.ActiveAbilities(player), slot)
+	return definition
 end
 
 local function applyVelocity(velocity: Vector3)
@@ -177,7 +178,7 @@ end
 local function findBiteTarget(root: BasePart, scale: number): (Model?, BasePart?, number)
 	local origin = root.Position
 	local look = root.CFrame.LookVector
-	local range = BITE_RANGE * math.max(scale, 0.5)
+	local range = BITE_RANGE * math.max(scale, 0.5) * InsectForms.StatsFor(player).Reach
 	local familyId = player:GetAttribute("FamilyId")
 	local bestModel: Model? = nil
 	local bestRoot: BasePart? = nil
@@ -229,8 +230,14 @@ local function findBiteTarget(root: BasePart, scale: number): (Model?, BasePart?
 end
 
 local function biteCooldown(): number
+	-- Miroir de CombatService.onBite (le serveur renvoie de toute façon le vrai cooldown).
 	local special = abilityForSlot("LeftClick")
-	return if special then math.max(BITE_COOLDOWN, special.Cooldown * 0.5) else BITE_COOLDOWN
+	local cooldown = if special then math.max(BITE_COOLDOWN, special.Cooldown * 0.5) else BITE_COOLDOWN
+	cooldown /= math.max(InsectForms.StatsFor(player).AttackSpeed, 0.1)
+	if InsectForms.IsTransformed(player) then
+		cooldown *= HYBRID_BITE_COOLDOWN_FACTOR
+	end
+	return cooldown
 end
 
 local function bite()
@@ -401,9 +408,45 @@ local function handleAction(actionName: string, inputState: Enum.UserInputState,
 		end
 		return Enum.ContextActionResult.Sink
 	end
+	-- Attaque chargée : X maintenu (le serveur mesure la charge entre "Start" et "Release").
+	if actionName == "MW_Heavy" then
+		if player:GetAttribute("BuildMode") == true then
+			return Enum.ContextActionResult.Pass
+		end
+		if inputState == Enum.UserInputState.Begin then
+			Remotes.Get("RequestHeavy"):FireServer("Start")
+		elseif inputState == Enum.UserInputState.End or inputState == Enum.UserInputState.Cancel then
+			Remotes.Get("RequestHeavy"):FireServer("Release")
+		end
+		return Enum.ContextActionResult.Sink
+	end
+	-- Esquive : bond court dans la direction de marche (en arrière à l'arrêt), i-frames serveur.
+	if actionName == "MW_Dodge" then
+		if inputState == Enum.UserInputState.Begin and os.clock() >= dodgeReadyAt then
+			local character = player.Character
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			local root = getRoot()
+			if humanoid and root and humanoid.Health > 0 and player:GetAttribute("IsGrabbed") ~= true then
+				dodgeReadyAt = os.clock() + DODGE_COOLDOWN
+				local move = Vector3.new(humanoid.MoveDirection.X, 0, humanoid.MoveDirection.Z)
+				local look = root.CFrame.LookVector
+				local direction = if move.Magnitude > 0.1 then move.Unit else -Vector3.new(look.X, 0, look.Z).Unit
+				applyVelocity(direction * DODGE_SPEED + Vector3.new(0, 6, 0))
+				Remotes.Get("RequestDodge"):FireServer()
+			end
+		end
+		return Enum.ContextActionResult.Sink
+	end
 	if actionName == "MW_DigStrength" then
 		if inputState == Enum.UserInputState.Begin then
 			cycleDigStrength()
+		end
+		return Enum.ContextActionResult.Sink
+	end
+	-- Transformation homme-insecte (ou retour anticipé) : simple demande, le serveur valide tout.
+	if actionName == "MW_Transform" then
+		if inputState == Enum.UserInputState.Begin then
+			Remotes.Get("RequestTransform"):FireServer()
 		end
 		return Enum.ContextActionResult.Sink
 	end
@@ -438,6 +481,25 @@ local function bindTouchFriendly(name: string, title: string, keys: { Enum.KeyCo
 	ContextActionService:SetPosition(name, position)
 end
 
+-- Y / Select toujours actifs (le serveur explique un refus) ; le bouton tactile n'apparaît que
+-- lorsque la transformation est possible ou en cours.
+-- shortcut: Select manette bascule aussi la navigation GUI par défaut (AutoSelectGuiEnabled) ; tous
+-- les autres boutons sont pris et les menus manette en dépendent. À revoir si un bouton se libère.
+local transformTouch: boolean? = nil
+local function refreshTransformBinding()
+	local wantTouch = player:GetAttribute("CanTransform") == true or player:GetAttribute("Transformed") == true
+	if wantTouch == transformTouch then
+		return
+	end
+	transformTouch = wantTouch
+	ContextActionService:UnbindAction("MW_Transform")
+	if wantTouch then
+		bindTouchFriendly("MW_Transform", "Transfo", { Enum.KeyCode.Y, Enum.KeyCode.ButtonSelect }, TRANSFORM_TOUCH_POSITION)
+	else
+		ContextActionService:BindAction("MW_Transform", handleAction, false, Enum.KeyCode.Y, Enum.KeyCode.ButtonSelect)
+	end
+end
+
 function AbilityController.Start()
 	if started then
 		return
@@ -464,7 +526,11 @@ function AbilityController.Start()
 	-- Shift : le shift lock est désactivé (default.project.json), la touche sert au boost.
 	bindTouchFriendly("MW_Boost", "Boost", { Enum.KeyCode.LeftShift, Enum.KeyCode.DPadLeft }, UDim2.new(1, -350, 1, -230))
 	bindTouchFriendly("MW_DigStrength", "Force", { Enum.KeyCode.V, Enum.KeyCode.DPadRight }, UDim2.new(1, -290, 1, -230))
+	bindTouchFriendly("MW_Heavy", "Charge", { Enum.KeyCode.X, Enum.KeyCode.DPadDown }, UDim2.new(1, -230, 1, -290))
+	bindTouchFriendly("MW_Dodge", "Esquive", { Enum.KeyCode.LeftAlt, Enum.KeyCode.ButtonL3 }, UDim2.new(1, -110, 1, -290))
 	player:SetAttribute("DigStrength", digStrength)
+	refreshTransformBinding()
+	player:GetAttributeChangedSignal("CanTransform"):Connect(refreshTransformBinding)
 
 	Remotes.Get("AbilityCast").OnClientEvent:Connect(onAbilityCast)
 	player.CharacterRemoving:Connect(function()
@@ -472,7 +538,20 @@ function AbilityController.Start()
 	end)
 	-- Nouvelle espèce = nouveaux pouvoirs : les recharges locales de l'ancienne ne valent plus.
 	player:GetAttributeChangedSignal("Species"):Connect(function()
-		table.clear(cooldownEnds)
+		table.clear(insectCooldowns)
+		table.clear(hybridCooldowns)
+	end)
+	-- Changement de forme = autre jeu d'attaques : on bascule sur les recharges de cette forme et
+	-- on les renvoie au hotbar (0 = carte libre), après sa propre remise à zéro.
+	player:GetAttributeChangedSignal("Transformed"):Connect(function()
+		cooldownEnds = if player:GetAttribute("Transformed") == true then hybridCooldowns else insectCooldowns
+		refreshTransformBinding()
+		task.defer(function()
+			local now = os.clock()
+			for _, slot in ipairs(InsectForms.SLOTS) do
+				AbilityController.CooldownStarted:Fire(slot, math.max((cooldownEnds[slot] or 0) - now, 0))
+			end
+		end)
 	end)
 	task.spawn(function()
 		while true do

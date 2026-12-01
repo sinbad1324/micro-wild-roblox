@@ -205,6 +205,13 @@ local Plans: { [string]: BodyPlan } = {
 		HeadSize = 0.6, ThoraxLength = 1.8, AbdomenLength = 1.8, AbdomenWidth = 0.4, LegStyle = "Long",
 		LegLength = 1.5, Antennae = "Long", Jaws = "None", Larva = "Nymph", LarvaColor = rgb(140, 160, 90),
 	}),
+	-- Coléoptère trapu dérivé du scarabée Hercule, sans corne, brun-noir mat.
+	Bousier = plan({
+		Primary = rgb(32, 24, 18), Secondary = rgb(58, 42, 28), Length = 1.05, HeadSize = 1.1,
+		AbdomenWidth = 1.3, AbdomenLength = 1.0, Jaws = "None", Wings = "Elytra", Antennae = "Clubbed",
+		Metallic = true, Pronotum = "Shield", LegColor = "Dark",
+		Larva = "Grub", LarvaColor = rgb(235, 225, 200),
+	}),
 
 	-- ==========================================
 	-- B. VOLANTS

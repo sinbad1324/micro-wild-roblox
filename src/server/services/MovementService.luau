@@ -11,6 +11,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
 local Remotes = require(ReplicatedStorage.shared.Remotes)
+local InsectForms = require(ReplicatedStorage.shared.InsectForms)
 
 export type ModifierKind = "Multiplier" | "Override"
 
@@ -167,7 +168,8 @@ local function tickBoost(player: Player, dt: number)
 	local humanoid = getHumanoid(player)
 	local moving = humanoid ~= nil and humanoid.MoveDirection.Magnitude > 0.1
 	if MovementService.HasModifier(player, BOOST_KEY) and moving then
-		energy = math.max(0, energy - BOOST_DRAIN * dt)
+		-- Endurance du rôle (InsectForms) : un insecte endurant boost plus longtemps.
+		energy = math.max(0, energy - BOOST_DRAIN / math.max(InsectForms.StatsFor(player).Stamina, 0.1) * dt)
 		if energy <= 0 then
 			boostExhausted[player] = true
 		end
