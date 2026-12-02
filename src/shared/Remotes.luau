@@ -25,6 +25,8 @@ export type RemoteEventName =
 	| "RequestLeaveNest" -- ()
 	| "RequestSelectSpecies" -- (speciesId: string)
 	| "RequestSpawnAsMother" -- (speciesId: string): naître adulte à 100% et fonder sa colonie
+	| "RequestClaimNest" -- (nestId: number): devenir la Maman d'un nid PNJ sans mère (naissance adulte)
+	| "RequestFeedLarva" -- (targetUserId: number?): Maman joueuse nourrit un bébé (nil = tous) avec la réserve
 	| "AdminCommand" -- (command: "Grow" | "Adult" | "Fill" | "NextSeason", amount: number?): tests, admins seulement
 	-- Diffusions serveur -> client
 	| "NestListChanged" -- ({ NestSummary })
@@ -69,6 +71,8 @@ Remotes.EventNames = {
 	"RequestLeaveNest",
 	"RequestSelectSpecies",
 	"RequestSpawnAsMother",
+	"RequestClaimNest",
+	"RequestFeedLarva",
 	"AdminCommand",
 	"NestListChanged",
 	"AbilityFeedback",

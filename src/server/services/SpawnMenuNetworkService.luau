@@ -28,8 +28,6 @@ local lastRequest: { [Player]: number } = {}
 local MOTHER_SPAWN_COOLDOWN = 60
 local MOTHER_NEST_DELAY = 1.5 -- laisse le corps se poser avant de construire le nid
 local lastMotherSpawn: { [number]: number } = {}
--- Taille max d'un nid : répartit les nouveaux joueurs entre Mamans (dont PNJ). Miroir côté client (SpawnMenuView).
-local MAX_NEST_CHILDREN = 6
 
 local function notify(player: Player, message: string, kind: string)
 	Remotes.Get("NotifyClient"):FireClient(player, message, kind)
@@ -40,7 +38,9 @@ local lastBroadcastSignature = ""
 local function nestSignature(summaries: { ServerTypes.NestSummary }): string
 	local parts = table.create(#summaries)
 	for _, summary in ipairs(summaries) do
-		table.insert(parts, tostring(summary.OwnerUserId) .. ":" .. summary.SpeciesId .. ":" .. tostring(summary.ChildCount) .. ":" .. tostring(summary.MotherAlive))
+		table.insert(parts, tostring(summary.OwnerUserId) .. ":" .. summary.SpeciesId .. ":" .. tostring(summary.ChildCount)
+			.. ":" .. tostring(summary.MotherAlive) .. ":" .. tostring(summary.Capacity)
+			.. ":" .. tostring(math.floor(summary.Health / math.max(summary.MaxHealth, 1) * 10)))
 	end
 	table.sort(parts)
 	return table.concat(parts, "|")
@@ -90,6 +90,32 @@ local function confirmSpawn(player: Player, speciesId: string, home: Vector3?)
 	end
 end
 
+-- Naissance d'un oeuf dans un nid (choisi par le joueur ou attribué par FindNestForEgg).
+-- `welcome` : message si le nid a une mère (sinon avertissement "nid sans mère").
+local function bornInNest(player: Player, speciesId: string, nestId: number, nest: ServerTypes.NestData, welcome: string): boolean
+	if player:GetAttribute("OwnerNestUserId") ~= nil then
+		GrowthAndNestService.LeaveNest(player)
+	end
+	if not GrowthAndNestService.JoinNest(player, nestId) then
+		return false
+	end
+	confirmSpawn(player, speciesId, nest.Position)
+	if nest.MotherAlive == false then
+		-- Nid orphelin : personne ne viendra nourrir l'oeuf (GDD §8.2), on le dit tout de suite.
+		notify(player, "Nid sans mère : personne ne vous nourrira, trouvez vite à manger !", "warning")
+	else
+		notify(player, welcome, "info")
+	end
+	local mother = Players:GetPlayerByUserId(nestId)
+	if mother then
+		notify(mother, player.Name .. " a éclos dans votre nid !", "info")
+	end
+	-- Seuls les nids PNJ permanents ont un id stable d'un serveur/session à l'autre.
+	ProgressionService.SetNestPreference(player, if nest.Permanent and nest.IsNpc then nestId else nil, "Bebe")
+	broadcastNestList()
+	return true
+end
+
 local function onSelectSpecies(player: Player, speciesId: unknown)
 	if not throttle(player) then
 		return
@@ -121,6 +147,16 @@ local function onSelectSpecies(player: Player, speciesId: unknown)
 		notify(player, "Vous êtes un " .. InsectData[id].Name .. " ! Chassez les insectes.", "info")
 		return
 	end
+	-- Insecte : naissance obligatoire dans un nid (le préféré s'il a de la place, sinon le plus adapté).
+	-- L'espèce choisie est gardée même dans un nid d'accueil d'une autre espèce.
+	local nestId, nest = GrowthAndNestService.FindNestForEgg(id, player:GetAttribute("HomeNestId") :: number?)
+	if nestId and nest then
+		local welcome = string.format("Vous êtes un oeuf de %s dans le nid de %s !", InsectData[id].Name, GrowthAndNestService.MotherName(nest))
+		if bornInNest(player, id, nestId, nest, welcome) then
+			return
+		end
+	end
+	warn("[SpawnMenuNetworkService] Aucun nid compatible pour " .. id .. " : naissance au nid sauvage.")
 	confirmSpawn(player, id, GrowthAndNestService.GetDefaultHome(id))
 	notify(player, "Vous êtes un oeuf de " .. InsectData[id].Name .. ". Restez au chaud !", "info")
 end
@@ -175,6 +211,7 @@ local function onCreateNest(player: Player, at: unknown)
 	end
 	if GrowthAndNestService.CreateNest(player, declared) then
 		notify(player, "Colonie fondée ! Les nouveaux joueurs peuvent naître dans votre nid.", "info")
+		ProgressionService.SetNestPreference(player, nil, "Maman")
 		broadcastNestList()
 	else
 		-- Retour dans la famille d'origine : liste inchangée, pas de diffusion. CreateNest a déjà
@@ -227,6 +264,47 @@ local function motherSpawnPoint(home: Vector3, character: Model?): Vector3
 	return home + Vector3.new(minSpacing + 4, 0, 0)
 end
 
+-- Naissance en Maman (onSpawnAsMother, onClaimNest) : option débloquée par le profil et délai écoulé.
+local function canBeMother(player: Player): boolean
+	local allowed, reason = ProgressionService.CanSpawnAsMother(player)
+	if not allowed then
+		notify(player, reason or "Option verrouillée.", "warning")
+		return false
+	end
+	local last = lastMotherSpawn[player.UserId]
+	local now = os.clock()
+	if last and now - last < MOTHER_SPAWN_COOLDOWN then
+		notify(player, string.format("Naître Maman à nouveau dans %d s.", math.ceil(MOTHER_SPAWN_COOLDOWN - (now - last))), "warning")
+		return false
+	end
+	return true
+end
+
+-- Naissance directe en adulte à 100% à `spot` (appelant : canStillChoose + canBeMother déjà vérifiés).
+-- Démarre le délai Maman. Ne fonde pas de nid.
+local function bornAsAdultMother(player: Player, id: string, spot: Vector3)
+	lastMotherSpawn[player.UserId] = os.clock()
+	-- Horloge partagée client/serveur : le menu affiche le compte à rebours au lieu d'un faux bouton actif.
+	player:SetAttribute("MotherSpawnReadyAt", workspace:GetServerTimeNow() + MOTHER_SPAWN_COOLDOWN)
+	-- Ordre synchrone (aucune attente avant SetStage) : Growth à 100 AVANT HasConfirmedSpawn, sinon
+	-- la boucle de croissance ferait avancer l'oeuf. Pas de StageChanged (ni PE ni mutation).
+	if player:GetAttribute("OwnerNestUserId") ~= nil then
+		GrowthAndNestService.LeaveNest(player)
+	end
+	player:SetAttribute("Species", id)
+	player:SetAttribute("HomePosition", spot)
+	player:SetAttribute("Mutation", nil)
+	player:SetAttribute("Growth", 100)
+	player:SetAttribute("CanLeaveNest", true)
+	player:SetAttribute("HasConfirmedSpawn", true)
+	-- Pas de mutation tirée ici : elle reste la récompense d'une vie menée jusqu'à l'âge adulte.
+	EvolutionDomain.SetStage(player, id, "Adulte", true)
+	local character = player.Character
+	if character and character.Parent then
+		character:PivotTo(CFrame.new(spot + Vector3.new(0, 3, 0)))
+	end
+end
+
 -- "Être une Maman" : naissance directe en adulte à 100%, puis fondation de colonie automatique.
 local function onSpawnAsMother(player: Player, speciesId: unknown)
 	if not throttle(player) then
@@ -241,23 +319,11 @@ local function onSpawnAsMother(player: Player, speciesId: unknown)
 		notify(player, "Les animaux ne fondent pas de colonie : choisissez-les dans la liste.", "warning")
 		return
 	end
-	local allowed, reason = ProgressionService.CanSpawnAsMother(player)
-	if not allowed then
-		notify(player, reason or "Option verrouillée.", "warning")
+	if not canBeMother(player) then
 		return
 	end
-	local now = os.clock()
-	local last = lastMotherSpawn[player.UserId]
-	if last and now - last < MOTHER_SPAWN_COOLDOWN then
-		notify(player, string.format("Naître Maman à nouveau dans %d s.", math.ceil(MOTHER_SPAWN_COOLDOWN - (now - last))), "warning")
-		return
-	end
-	lastMotherSpawn[player.UserId] = now
-	-- Horloge partagée client/serveur : le menu affiche le compte à rebours au lieu d'un faux bouton actif.
-	player:SetAttribute("MotherSpawnReadyAt", workspace:GetServerTimeNow() + MOTHER_SPAWN_COOLDOWN)
 
 	local id = speciesId :: string
-	local character = player.Character
 	local aquatic = InsectData[id].Category == "Aquatique"
 	-- Seule une Maman aquatique naît à la nurserie de la mare ; les volants à larve aquatique
 	-- (Libellule, Moustique...) sont adultes : nid sauvage terrestre, sinon noyade au fond.
@@ -265,24 +331,8 @@ local function onSpawnAsMother(player: Player, speciesId: unknown)
 		or (WorldLayout.SPAWN_POSITION + Vector3.new(0, 2, 0))
 	-- Aquatique : la maison est sous l'eau (nurserie de la mare, centrée en X sur une mare de 200 studs) :
 	-- on se décale hors de l'espacement minimal des nids, sinon la colonie automatique est refusée.
-	local spot = if aquatic then home + Vector3.new(GameConstants.NEST_RADIUS * 2 + 4, 0, 0) else motherSpawnPoint(home, character)
-
-	-- Ordre synchrone (aucune attente avant SetStage) : Growth à 100 AVANT HasConfirmedSpawn, sinon
-	-- la boucle de croissance ferait avancer l'oeuf. Pas de StageChanged (ni PE ni mutation).
-	if player:GetAttribute("OwnerNestUserId") ~= nil then
-		GrowthAndNestService.LeaveNest(player)
-	end
-	player:SetAttribute("Species", id)
-	player:SetAttribute("HomePosition", spot)
-	player:SetAttribute("Mutation", nil)
-	player:SetAttribute("Growth", 100)
-	player:SetAttribute("CanLeaveNest", true)
-	player:SetAttribute("HasConfirmedSpawn", true)
-	-- Pas de mutation tirée ici : elle reste la récompense d'une vie menée jusqu'à l'âge adulte.
-	EvolutionDomain.SetStage(player, id, "Adulte", true)
-	if character and character.Parent then
-		character:PivotTo(CFrame.new(spot + Vector3.new(0, 3, 0)))
-	end
+	local spot = if aquatic then home + Vector3.new(GameConstants.NEST_RADIUS * 2 + 4, 0, 0) else motherSpawnPoint(home, player.Character)
+	bornAsAdultMother(player, id, spot)
 	notify(player, "Vous êtes une Maman " .. InsectData[id].Name .. " ! Votre colonie se construit...", "info")
 
 	local lifeToken = player:GetAttribute("LifeToken")
@@ -296,11 +346,66 @@ local function onSpawnAsMother(player: Player, speciesId: unknown)
 		end
 		if GrowthAndNestService.CreateNest(player) then
 			notify(player, "Colonie fondée ! Les nouveaux joueurs peuvent naître dans votre nid.", "info")
+			ProgressionService.SetNestPreference(player, nil, "Maman")
 			broadcastNestList()
 		else
 			notify(player, "Trouvez un bon endroit au sol puis appuyez sur « Fonder une colonie ».", "warning")
 		end
 	end)
+end
+
+-- "Devenir sa Maman" : un oeuf prend la place de la Maman PNJ morte (ou nourrice pas encore arrivée)
+-- d'un nid existant. Il naît adulte de l'espèce du nid, bébés et réserve compris.
+local function onClaimNest(player: Player, nestId: unknown)
+	if not throttle(player) then
+		return
+	end
+	if typeof(nestId) ~= "number" or not canStillChoose(player) then
+		notify(player, "Choix impossible maintenant.", "warning")
+		return
+	end
+	if GrowthAndNestService.ActiveNests[player.UserId] ~= nil then
+		notify(player, "Vous dirigez déjà une colonie.", "warning")
+		return
+	end
+	local id = nestId :: number
+	local nest = GrowthAndNestService.GetNest(id)
+	-- Coeur à 0 PV : sa destruction (différée) est en cours, le nid ne se revendique plus.
+	local heartDead = nest ~= nil and nest.Heart ~= nil and nest.Heart.Health <= 0
+	if not nest or nest.IsNpc ~= true or nest.MotherAlive ~= false or nest.Destroyed == true or heartDead or InsectData[nest.SpeciesId] == nil then
+		notify(player, "Ce nid a déjà une Maman.", "warning")
+		Remotes.Get("NestListChanged"):FireClient(player, GrowthAndNestService.GetNestSummaries())
+		return
+	end
+	if not canBeMother(player) then
+		return
+	end
+	-- Le nid est pris AVANT la naissance (SetStage peut céder la main) : ni second prétendant, ni
+	-- nourrice/réapparition PNJ (leurs délais vérifient ActiveNests), ni oeuf entre les deux.
+	if player:GetAttribute("OwnerNestUserId") ~= nil then
+		GrowthAndNestService.LeaveNest(player)
+	end
+	if not GrowthAndNestService.RekeyNest(id, player.UserId, GrowthAndNestService.FamilyIdFor(player.UserId)) then
+		notify(player, "Ce nid ne peut pas être revendiqué.", "warning")
+		return
+	end
+	nest.IsNpc = nil
+	nest.DisplayName = nil
+	nest.MotherAlive = nil
+	bornAsAdultMother(player, nest.SpeciesId, nest.Position)
+	-- Comme CreateNest, une fois adulte (TransformService réagit seul à IsMother).
+	player:SetAttribute("IsMother", true)
+	player:SetAttribute("FamilyId", nest.FamilyId)
+	player:SetAttribute("HomePosition", nest.Position)
+	GrowthAndNestService.RefreshNestDisplay(player.UserId)
+	for _, child in ipairs(nest.Children) do
+		if child.Parent then
+			notify(child, player.Name .. " est votre nouvelle Maman !", "info")
+		end
+	end
+	notify(player, "Vous êtes la Maman de ce nid : nourrissez vos bébés avec la réserve !", "info")
+	ProgressionService.SetNestPreference(player, nil, "Maman")
+	broadcastNestList()
 end
 
 local function onJoinNest(player: Player, motherUserId: unknown)
@@ -323,33 +428,12 @@ local function onJoinNest(player: Player, motherUserId: unknown)
 		return
 	end
 	-- Seuls les enfants encore dépendants comptent : un adulte reste dans Children (FamilyId) sans occuper de place.
-	local dependents = 0
-	for _, child in ipairs(nest.Children) do
-		if child:GetAttribute("CanLeaveNest") ~= true then
-			dependents += 1
-		end
-	end
-	if dependents >= MAX_NEST_CHILDREN then
+	if GrowthAndNestService.CountDependents(nest) >= (nest.Capacity or GameConstants.NEST_CAPACITY) then
 		notify(player, "Ce nid est complet, choisissez-en un autre.", "warning")
 		return
 	end
-	if player:GetAttribute("OwnerNestUserId") ~= nil then
-		GrowthAndNestService.LeaveNest(player)
-	end
-	if GrowthAndNestService.JoinNest(player, motherUserId :: number) then
-		confirmSpawn(player, nest.SpeciesId, nest.Position)
-		if nest.MotherAlive == false then
-			-- Nid orphelin : personne ne viendra nourrir l'oeuf (GDD §8.2), on le dit tout de suite.
-			notify(player, "Nid sans mère : personne ne vous nourrira, trouvez vite à manger !", "warning")
-		else
-			notify(player, "Vous êtes né(e) dans le nid de votre Maman !", "info")
-		end
-		local mother = Players:GetPlayerByUserId(motherUserId :: number)
-		if mother then
-			notify(mother, player.Name .. " a éclos dans votre nid !", "info")
-		end
-		broadcastNestList()
-	end
+	-- Nid choisi : l'espèce est celle de la Maman (comme avant).
+	bornInNest(player, nest.SpeciesId, motherUserId :: number, nest, "Vous êtes né(e) dans le nid de votre Maman !")
 end
 
 local function onLeaveNest(player: Player)
@@ -370,6 +454,7 @@ function SpawnMenuNetworkService.Start()
 	Remotes.Get("RequestJoinNest").OnServerEvent:Connect(onJoinNest)
 	Remotes.Get("RequestLeaveNest").OnServerEvent:Connect(onLeaveNest)
 	Remotes.Get("RequestSpawnAsMother").OnServerEvent:Connect(onSpawnAsMother)
+	Remotes.Get("RequestClaimNest").OnServerEvent:Connect(onClaimNest)
 
 	-- Snapshot immédiat pour l'arrivant (sinon jusqu'à 10s de liste vide).
 	Players.PlayerAdded:Connect(function(player)

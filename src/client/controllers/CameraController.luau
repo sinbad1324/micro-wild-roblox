@@ -14,6 +14,9 @@ local RunService = game:GetService("RunService")
 
 local CameraController = {}
 
+-- Vrai pendant une cinématique (HatchCinematicController) : on ne touche plus ni CFrame ni FOV.
+CameraController.Paused = false
+
 local player = Players.LocalPlayer
 local started = false
 
@@ -121,7 +124,7 @@ local function onRender(dt: number)
 	local character = player.Character
 	local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
 	local root = if humanoid then humanoid.RootPart else nil
-	if not camera or not character or not humanoid or not root then
+	if CameraController.Paused or not camera or not character or not humanoid or not root then
 		smoothRootY = nil
 		return
 	end

@@ -34,6 +34,9 @@ type Profile = {
 	BestLifeKills: number,
 	-- Quêtes de maîtrise (MasteryQuests) : compteurs cumulés sur toutes les vies.
 	Mastery: { [string]: number },
+	-- Nid de rattachement (id stable d'un nid PNJ permanent, négatif) et dernier rôle ("Maman" / "Bebe").
+	HomeNestId: number?,
+	LastRole: string?,
 }
 
 local DAILY_BASE_POINTS = 50 -- x jour de série (plafonné à 7)
@@ -50,6 +53,8 @@ local store: DataStore? = nil
 local profiles: { [Player]: Profile } = {}
 -- Vrai si le chargement a échoué : on ne sauvegarde JAMAIS par-dessus des données qu'on n'a pas lues.
 local loadFailed: { [Player]: boolean } = {}
+-- Choix de nid/rôle faits avant la fin du chargement du profil : appliqués au profil une fois chargé.
+local pendingNestPref: { [Player]: { HomeNestId: number?, LastRole: string? } } = {}
 
 local function newProfile(): Profile
 	return {
@@ -59,12 +64,26 @@ local function newProfile(): Profile
 	}
 end
 
+-- Id de nid sauvegardable : entier fini négatif (ids des nids PNJ), sinon nil.
+local function validHomeNestId(value: unknown): number?
+	if typeof(value) == "number" and value < 0 and value > -math.huge and math.floor(value) == value then
+		return value
+	end
+	return nil
+end
+
+local function validRole(value: unknown): string?
+	return if value == "Maman" or value == "Bebe" then value :: string else nil
+end
+
 local function sanitize(raw: unknown): Profile
 	local profile = newProfile()
 	if typeof(raw) ~= "table" then
 		return profile
 	end
 	local data = raw :: { [string]: any }
+	profile.HomeNestId = validHomeNestId(data.HomeNestId)
+	profile.LastRole = validRole(data.LastRole)
 	if typeof(data.EvolutionPoints) == "number" then
 		profile.EvolutionPoints = math.max(0, math.floor(data.EvolutionPoints))
 	end
@@ -148,6 +167,9 @@ local function saveProfile(player: Player)
 					-- La série peut retomber à 1 : on garde la version du jour le plus récent.
 					DailyStreak = if profile.LastDailyDay >= stored.LastDailyDay then profile.DailyStreak else stored.DailyStreak,
 					LastDailyDay = math.max(stored.LastDailyDay, profile.LastDailyDay),
+					-- Préférences (pas des compteurs) : la valeur de la session gagne (dernière écriture).
+					HomeNestId = profile.HomeNestId,
+					LastRole = profile.LastRole,
 				}
 				for id in pairs(profile.Mutations) do
 					merged.Mutations[id] = true
@@ -492,6 +514,21 @@ function ProgressionService.CanSpawnAsMother(player: Player): (boolean, string?)
 	return false, string.format("Devenez adulte une fois ou atteignez %d PE pour naître Maman.", MOTHER_SPAWN_MIN_POINTS)
 end
 
+-- Nid de rattachement + dernier rôle (sauvegardés avec le profil). Profil pas encore chargé :
+-- gardé en attente et appliqué au chargement (sinon le choix de cette session serait perdu).
+function ProgressionService.SetNestPreference(player: Player, homeNestId: number?, role: string?)
+	local pref = { HomeNestId = validHomeNestId(homeNestId), LastRole = validRole(role) }
+	local profile = profiles[player]
+	if profile then
+		profile.HomeNestId = pref.HomeNestId
+		profile.LastRole = pref.LastRole
+	else
+		pendingNestPref[player] = pref
+	end
+	player:SetAttribute("HomeNestId", pref.HomeNestId)
+	player:SetAttribute("LastRole", pref.LastRole)
+end
+
 function ProgressionService.RecordDeath(player: Player)
 	local profile = profiles[player]
 	if profile then
@@ -551,8 +588,17 @@ local function onPlayerAdded(player: Player)
 		return -- parti pendant le chargement
 	end
 	profiles[player] = profile
+	local pending = pendingNestPref[player]
+	if pending then
+		pendingNestPref[player] = nil
+		profile.HomeNestId = pending.HomeNestId
+		profile.LastRole = pending.LastRole
+	end
 	refreshLeaderstats(player)
 	publishMastery(player, profile)
+	-- Lus par SpawnMenuNetworkService (nid préféré) et le menu client (onglet Maman par défaut).
+	player:SetAttribute("HomeNestId", profile.HomeNestId)
+	player:SetAttribute("LastRole", profile.LastRole)
 	task.delay(6, function() -- après l'écran de chargement, pour qu'on voie la récompense
 		if profiles[player] == profile then
 			claimDaily(player, profile)
@@ -580,6 +626,7 @@ function ProgressionService.Start()
 		saveProfile(player)
 		profiles[player] = nil
 		loadFailed[player] = nil
+		pendingNestPref[player] = nil
 		xpBySource[player] = nil
 		growingXp[player] = nil
 	end)

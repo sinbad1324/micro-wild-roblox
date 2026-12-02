@@ -2,8 +2,12 @@
 -- GrowthAndNestService.luau
 -- Nids (Maman/Colonie, GDD §2 et §8.2) + progression de croissance des insectes.
 -- API utilisée par SpawnMenuNetworkService / FoodService / PlayerLifecycleService :
---   CreateNest(motherPlayer), RemoveNest(ownerUserId), JoinNest(childPlayer, motherUserId),
---   LeaveNest(childPlayer), GetNestSummaries(), RefreshNestDisplay(ownerUserId), GetDefaultHome(speciesId)
+--   CreateNest(motherPlayer), RemoveNest(ownerUserId, destroyed?), JoinNest(childPlayer, motherUserId),
+--   LeaveNest(childPlayer), GetNestSummaries(), RefreshNestDisplay(ownerUserId), GetDefaultHome(speciesId),
+--   FindNestForEgg(speciesId, preferredId?, excludeId?), RekeyNest(oldId, newId, familyId), CountDependents(nest)
+--
+-- Naissance obligatoire au nid : chaque oeuf d'insecte est placé dans un vrai nid (FindNestForEgg).
+-- Chaque nid a un "coeur" (Humanoid tagué "NestHeart") attaquable seulement quand il n'a pas de mère.
 --
 -- Chaque nid est un modèle 3D construit selon l'espèce de la Maman (fourmilière, ruche, toile...),
 -- tagué "Shelter" (chaleur, abri d'hiver). Deux "nids IA" (sol + mare) accueillent les joueurs
@@ -59,6 +63,16 @@ local pondAINestPosition: Vector3? = nil
 
 local function familyIdFor(motherUserId: number): string
 	return "Nest_" .. tostring(motherUserId)
+end
+
+function GrowthAndNestService.FamilyIdFor(userId: number): string
+	return familyIdFor(userId)
+end
+
+-- Appelé quand une Maman joueuse meurt/part (RemoveNest sans destruction). Remplacé par
+-- NpcMotherService (nourrice PNJ) : retourne true si le nid a été repris et ne doit pas disparaître.
+function GrowthAndNestService.NestOrphanedHook(_ownerUserId: number, _nest: ServerTypes.NestData): boolean
+	return false
 end
 
 local function notify(player: Player, message: string, kind: string)
@@ -224,10 +238,11 @@ local function buildNestModel(style: NestStyle, groundPosition: Vector3, eggColo
 		end
 	end
 
-	-- Quelques oeufs visibles dans chaque nid.
+	-- Un emplacement d'oeuf par place du nid (affichés selon les bébés au stade Oeuf, voir refreshEggs).
 	if style ~= "Toile" and style ~= "Ootheque" then
-		for i = 1, 5 do
-			local angle = i / 5 * math.pi * 2
+		local slots = GameConstants.NEST_CAPACITY
+		for i = 1, slots do
+			local angle = i / slots * math.pi * 2
 			ellipsoidPart(model, "Oeuf", Vector3.new(1.1, 1.5, 1.1), base * CFrame.new(math.cos(angle) * 2.2, 2.2, math.sin(angle) * 2.2), eggColor, Enum.Material.SmoothPlastic)
 		end
 	end
@@ -248,7 +263,7 @@ GrowthAndNestService.NestStyleNames = NEST_STYLE_NAMES
 local function attachNestLabel(core: BasePart, text: string)
 	local billboard = Instance.new("BillboardGui")
 	billboard.Name = "NestLabel"
-	billboard.Size = UDim2.fromOffset(220, 50)
+	billboard.Size = UDim2.fromOffset(220, 70) -- 3 lignes : nom, bébés/réserve, PV du nid
 	billboard.StudsOffsetWorldSpace = Vector3.new(0, 12, 0)
 	billboard.MaxDistance = 140
 	billboard.AlwaysOnTop = false
@@ -272,6 +287,159 @@ local function setNestLabel(core: BasePart, text: string)
 	if label then
 		label.Text = text
 	end
+end
+
+-- Bébés encore dépendants : un adulte reste dans Children (FamilyId) mais n'occupe plus de place.
+local function countDependents(nest: ServerTypes.NestData): number
+	local count = 0
+	for _, child in ipairs(nest.Children) do
+		if child:GetAttribute("CanLeaveNest") ~= true then
+			count += 1
+		end
+	end
+	return count
+end
+
+GrowthAndNestService.CountDependents = countDependents
+
+local function capacityOf(nest: ServerTypes.NestData): number
+	return nest.Capacity or GameConstants.NEST_CAPACITY
+end
+
+-- Nom de la Maman d'un nid (PNJ : nom affiché ; joueuse : pseudo).
+function GrowthAndNestService.MotherName(nest: ServerTypes.NestData): string
+	if nest.IsNpc then
+		return nest.DisplayName or "PNJ"
+	end
+	local owner = Players:GetPlayerByUserId(nest.OwnerUserId)
+	return if owner then owner.Name else "?"
+end
+
+-- Texte du panneau seulement (appelé à chaque variation de PV du coeur : doit rester léger).
+local function updateNestLabel(nest: ServerTypes.NestData)
+	local core = nest.Model and nest.Model.PrimaryPart
+	if not core then
+		return
+	end
+	local species = InsectData[nest.SpeciesId]
+	local motherless = nest.MotherAlive == false
+	local build = nest.BuildLevel or 0
+	local heart = nest.Heart
+	local vulnerable = heart ~= nil and heart.Parent ~= nil and heart.Parent:GetAttribute("Vulnerable") == true
+	local healthLine = if heart
+		then string.format("\nPV %d%%%s", math.floor(heart.Health / math.max(heart.MaxHealth, 1) * 100 + 0.5), if vulnerable then " • VULNÉRABLE" else "")
+		else ""
+	setNestLabel(
+		core,
+		string.format(
+			"%s de %s%s (%s)\nBébés %d/%d • Réserve : %d%s%s",
+			nest.Style or "Nid",
+			GrowthAndNestService.MotherName(nest),
+			if motherless then " — sans mère" else "",
+			if species then species.Name else nest.SpeciesId,
+			countDependents(nest),
+			capacityOf(nest),
+			math.floor(nest.StoredFood),
+			if (nest.BuildPoints or 0) > 0 then string.format(" • Construit : niv %d (%d pts)", build, nest.BuildPoints or 0) else "",
+			healthLine
+		)
+	)
+end
+
+-- Parts "Oeuf" de chaque modèle de nid, mises en cache (pas de GetDescendants à chaque rafraîchissement).
+local eggPartsCache: { [Model]: { BasePart } } = {}
+setmetatable(eggPartsCache, { __mode = "k" })
+
+local function eggPartsOf(model: Model): { BasePart }
+	local cached = eggPartsCache[model]
+	if cached then
+		return cached
+	end
+	local eggs: { BasePart } = {}
+	for _, descendant in ipairs(model:GetDescendants()) do
+		if descendant:IsA("BasePart") and descendant.Name == "Oeuf" then
+			table.insert(eggs, descendant)
+		end
+	end
+	eggPartsCache[model] = eggs
+	return eggs
+end
+
+-- Autant d'oeufs visibles que de bébés au stade Oeuf : un oeuf disparaît quand son bébé éclot.
+local function refreshEggs(nest: ServerTypes.NestData)
+	local model = nest.Model
+	if not model then
+		return
+	end
+	local eggCount = 0
+	for _, child in ipairs(nest.Children) do
+		if child.Parent and child:GetAttribute("Stage") == "Oeuf" then
+			eggCount += 1
+		end
+	end
+	for index, part in ipairs(eggPartsOf(model)) do
+		part.Transparency = if index <= eggCount then 0 else 1
+	end
+end
+
+-- Coeur du nid : Humanoid sur une racine ancrée invisible. CombatService ne le cible que si
+-- l'attribut Vulnerable est vrai (nid sans mère) et jamais par sa propre famille. À 0 PV, le nid
+-- est détruit et ses bébés sont recueillis par un autre nid.
+local function attachNestHeart(nest: ServerTypes.NestData)
+	local model = nest.Model
+	local core = model and model.PrimaryPart
+	if not model or not core then
+		return
+	end
+	local configured = model:GetAttribute("MaxHealth")
+	local maxHealth = if typeof(configured) == "number" and configured > 0 then configured else GameConstants.NEST_MAX_HEALTH
+
+	local heart = Instance.new("Model")
+	heart.Name = "CoeurDuNid"
+	local root = Instance.new("Part")
+	root.Name = "HumanoidRootPart"
+	root.Size = Vector3.new(2, 2, 2)
+	root.CFrame = CFrame.new(core.Position)
+	root.Transparency = 1
+	root.Anchored = true
+	root.CanCollide = false
+	root.CanTouch = false
+	root.CanQuery = false
+	root.CastShadow = false
+	root.Parent = heart
+	heart.PrimaryPart = root
+	local humanoid = Instance.new("Humanoid")
+	humanoid.RequiresNeck = false
+	humanoid.BreakJointsOnDeath = false
+	humanoid.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+	humanoid.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff
+	humanoid.MaxHealth = maxHealth
+	humanoid.Health = maxHealth
+	humanoid.Parent = heart
+	heart:SetAttribute("NestId", nest.OwnerUserId)
+	heart:SetAttribute("FamilyId", nest.FamilyId)
+	heart:SetAttribute("HitRadius", GameConstants.NEST_HEART_HIT_RADIUS)
+	heart:SetAttribute("Vulnerable", nest.MotherAlive == false)
+	heart.Parent = model
+	-- Le panneau de la Maman (client) retrouve son nid par cet attribut.
+	model:SetAttribute("FamilyId", nest.FamilyId)
+	nest.Heart = humanoid
+
+	humanoid.HealthChanged:Connect(function()
+		if GrowthAndNestService.ActiveNests[nest.OwnerUserId] == nest then
+			updateNestLabel(nest)
+		end
+	end)
+	humanoid.Died:Connect(function()
+		task.defer(function()
+			-- Id relu sur le nid : il a pu changer de clé (RekeyNest) depuis la création du coeur.
+			if GrowthAndNestService.ActiveNests[nest.OwnerUserId] == nest then
+				GrowthAndNestService.RemoveNest(nest.OwnerUserId, true)
+				Remotes.Get("NestListChanged"):FireAllClients(GrowthAndNestService.GetNestSummaries())
+			end
+		end)
+	end)
+	CollectionService:AddTag(heart, "NestHeart")
 end
 
 -- ============================================================
@@ -342,7 +510,7 @@ function GrowthAndNestService.CreateNest(motherPlayer: Player, at: Vector3?): bo
 	core:SetAttribute("OwnerUserId", motherPlayer.UserId)
 	attachNestLabel(core, "")
 
-	GrowthAndNestService.ActiveNests[motherPlayer.UserId] = {
+	local nest: ServerTypes.NestData = {
 		OwnerUserId = motherPlayer.UserId,
 		FamilyId = familyIdFor(motherPlayer.UserId),
 		SpeciesId = speciesId,
@@ -352,6 +520,8 @@ function GrowthAndNestService.CreateNest(motherPlayer: Player, at: Vector3?): bo
 		Model = model,
 		Style = NEST_STYLE_NAMES[style] or "Nid",
 	}
+	GrowthAndNestService.ActiveNests[motherPlayer.UserId] = nest
+	attachNestHeart(nest)
 	motherPlayer:SetAttribute("IsMother", true)
 	motherPlayer:SetAttribute("FamilyId", familyIdFor(motherPlayer.UserId))
 	motherPlayer:SetAttribute("HomePosition", groundPosition + Vector3.new(0, 2, 0))
@@ -361,12 +531,23 @@ end
 
 -- Nid d'une Maman PNJ (NpcMotherService) : id = GameConstants.NPC_NEST_ID_BASE - index,
 -- FamilyId "NpcNest_<index>". JoinNest / LeaveNest / GetNest / nourrissage marchent comme pour un joueur.
-function GrowthAndNestService.RegisterNpcNest(index: number, speciesId: string, groundPosition: Vector3, displayName: string): (number, ServerTypes.NestData)
+-- `existingModel` : nid placé dans Studio (tag "Nest"), utilisé tel quel avec sa PrimaryPart comme centre.
+function GrowthAndNestService.RegisterNpcNest(index: number, speciesId: string, groundPosition: Vector3, displayName: string, existingModel: Model?, capacity: number?): (number, ServerTypes.NestData)
 	local id = GameConstants.NPC_NEST_ID_BASE - index
-	local plan = InsectBodyPlans.Get(speciesId)
 	local style = nestStyleFor(speciesId)
-	local model, core = buildNestModel(style, groundPosition, plan.LarvaColor:Lerp(Color3.new(1, 1, 1), 0.6))
-	model.Name = "NidPNJ_" .. tostring(index)
+	local model: Model
+	local core: BasePart
+	local studioCore = existingModel and existingModel.PrimaryPart
+	if existingModel and studioCore then
+		model = existingModel
+		core = studioCore
+		CollectionService:AddTag(core, "Shelter") -- comme le centre d'un nid généré (buildNestModel)
+		model.Parent = getNestsFolder() -- même dossier que les nids générés (lu par le client)
+	else
+		local plan = InsectBodyPlans.Get(speciesId)
+		model, core = buildNestModel(style, groundPosition, plan.LarvaColor:Lerp(Color3.new(1, 1, 1), 0.6))
+		model.Name = "NidPNJ_" .. tostring(index)
+	end
 	core:SetAttribute("OwnerUserId", id)
 	core:SetAttribute("IsNpcNest", true)
 	attachNestLabel(core, "")
@@ -382,15 +563,55 @@ function GrowthAndNestService.RegisterNpcNest(index: number, speciesId: string, 
 		IsNpc = true,
 		DisplayName = displayName,
 		MotherAlive = true,
+		Permanent = true,
+		Capacity = capacity,
 	}
 	GrowthAndNestService.ActiveNests[id] = nest
+	attachNestHeart(nest)
 	GrowthAndNestService.RefreshNestDisplay(id)
 	return id, nest
 end
 
-function GrowthAndNestService.RemoveNest(ownerUserId: number)
+-- Change la clé d'un nid (Maman joueuse -> nourrice PNJ, ou nid PNJ revendiqué par un joueur) sans
+-- toucher à ses bébés : famille, attributs du modèle et du coeur suivent.
+function GrowthAndNestService.RekeyNest(oldId: number, newId: number, familyId: string): boolean
+	local nest = GrowthAndNestService.ActiveNests[oldId]
+	if not nest or GrowthAndNestService.ActiveNests[newId] ~= nil then
+		return false
+	end
+	GrowthAndNestService.ActiveNests[oldId] = nil
+	GrowthAndNestService.ActiveNests[newId] = nest
+	nest.OwnerUserId = newId
+	nest.FamilyId = familyId
+	for _, child in ipairs(nest.Children) do
+		if child.Parent then
+			child:SetAttribute("FamilyId", familyId)
+			child:SetAttribute("OwnerNestUserId", newId)
+		end
+	end
+	local model = nest.Model
+	if model then
+		model:SetAttribute("FamilyId", familyId) -- lu par NestBuildingService / le panneau Maman
+		local core = model.PrimaryPart
+		if core then
+			core:SetAttribute("OwnerUserId", newId)
+			-- Ids PNJ < NPC_NEST_ID_BASE : un joueur de test Studio (UserId -1, -2...) n'est pas un PNJ.
+			core:SetAttribute("IsNpcNest", newId < GameConstants.NPC_NEST_ID_BASE)
+		end
+	end
+	local heartModel = nest.Heart and nest.Heart.Parent
+	if heartModel then
+		heartModel:SetAttribute("NestId", newId)
+		heartModel:SetAttribute("FamilyId", familyId)
+	end
+	GrowthAndNestService.RefreshNestDisplay(newId)
+	return true
+end
+
+-- `destroyed` : coeur du nid tombé à 0 PV (pas de reprise par une nourrice, les bébés déménagent).
+function GrowthAndNestService.RemoveNest(ownerUserId: number, destroyed: boolean?)
 	local nest = GrowthAndNestService.ActiveNests[ownerUserId]
-	GrowthAndNestService.ActiveNests[ownerUserId] = nil
+	-- En premier : TransformService surveille IsMother (fin de la forme réservée aux Mamans).
 	local owner = Players:GetPlayerByUserId(ownerUserId)
 	if owner then
 		owner:SetAttribute("IsMother", false)
@@ -399,13 +620,34 @@ function GrowthAndNestService.RemoveNest(ownerUserId: number)
 	if not nest then
 		return
 	end
+	-- Maman joueuse morte/partie : une nourrice PNJ peut reprendre le nid, bébés compris.
+	if not destroyed and GrowthAndNestService.NestOrphanedHook(ownerUserId, nest) then
+		return
+	end
+	GrowthAndNestService.ActiveNests[ownerUserId] = nil
+	nest.Destroyed = destroyed == true
 	for _, child in ipairs(nest.Children) do
 		if child.Parent then
 			child:SetAttribute("FamilyId", nil)
 			child:SetAttribute("OwnerNestUserId", nil)
-			-- Orphelin : rattaché au nid sauvage (sinon tenu en laisse autour d'un nid disparu).
+			-- Bébé encore dépendant : recueilli par un autre nid (pas de naissance hors nid).
+			if child:GetAttribute("CanLeaveNest") ~= true then
+				local targetId, target = GrowthAndNestService.FindNestForEgg((child:GetAttribute("Species") :: string?) or "", nil, ownerUserId)
+				if targetId and target and GrowthAndNestService.JoinNest(child, targetId) then
+					child:SetAttribute("HomePosition", target.Position)
+					-- Oeuf/cocon immobiles : déplacés tout de suite (une larve serait de toute façon ramenée par la laisse).
+					local character = child.Character
+					local stage = child:GetAttribute("Stage")
+					if character and (stage == "Oeuf" or stage == "Cocon") and child:GetAttribute("IsGrabbed") ~= true then
+						character:PivotTo(CFrame.new(target.Position + Vector3.new(0, 3, 0)))
+					end
+					notify(child, "Votre nid est détruit : vous êtes recueilli(e) par " .. GrowthAndNestService.MotherName(target) .. ".", "warning")
+					continue
+				end
+			end
+			-- Orphelin sans nid compatible : rattaché au nid sauvage (sinon tenu en laisse autour d'un nid disparu).
 			child:SetAttribute("HomePosition", GrowthAndNestService.GetDefaultHome((child:GetAttribute("Species") :: string?) or ""))
-			notify(child, "Votre Maman est morte : le nid est détruit !", "warning")
+			notify(child, if destroyed then "Votre nid a été détruit !" else "Votre Maman est morte : le nid est détruit !", "warning")
 		end
 	end
 	if nest.Model then
@@ -451,42 +693,81 @@ function GrowthAndNestService.GetNest(ownerUserId: number): ServerTypes.NestData
 	return GrowthAndNestService.ActiveNests[ownerUserId]
 end
 
--- Bébés encore dépendants : un adulte reste dans Children (FamilyId) mais n'est plus un bébé du nid
--- (même règle que le plafond de SpawnMenuNetworkService).
-local function countDependents(nest: ServerTypes.NestData): number
-	local count = 0
-	for _, child in ipairs(nest.Children) do
-		if child:GetAttribute("CanLeaveNest") ~= true then
-			count += 1
-		end
-	end
-	return count
+-- Habitat d'un oeuf : larve aquatique (Libellule, Moustique...) ou espèce aquatique.
+local function isAquaticSpecies(speciesId: string): boolean
+	local species = InsectData[speciesId]
+	return GameConstants.AQUATIC_LARVA_SPECIES[speciesId] == true or (species ~= nil and species.Category == "Aquatique")
 end
 
+-- Habitat d'un nid : seules les Mamans "Aquatique" nichent sous l'eau ; une Maman Libellule adulte
+-- niche au sol (onSpawnAsMother), ses larves y suffoqueraient (branchies).
+local function isAquaticNest(nest: ServerTypes.NestData): boolean
+	local species = InsectData[nest.SpeciesId]
+	return species ~= nil and species.Category == "Aquatique"
+end
+
+-- Coeur attaquable : nid sans mère, sauf le dernier nid de son habitat (sinon les oeufs de cet
+-- habitat naîtraient hors nid, au nid sauvage, jusqu'à la reconstruction).
+local function isVulnerable(nest: ServerTypes.NestData): boolean
+	if nest.MotherAlive ~= false then
+		return false
+	end
+	local aquatic = isAquaticNest(nest)
+	for _, other in pairs(GrowthAndNestService.ActiveNests) do
+		if other ~= nest and other.Destroyed ~= true and isAquaticNest(other) == aquatic then
+			return true
+		end
+	end
+	return false
+end
+
+-- Rang d'un nid pour un oeuf (plus petit = meilleur), dans l'ordre : place libre, mère vivante,
+-- même espèce, puis le moins rempli. Le remplissage est plafonné à 9 pour ne jamais dépasser le poids 10.
+local function eggNestScore(dependents: number, capacity: number, motherless: boolean, sameSpecies: boolean): number
+	local fill = dependents / math.max(capacity, 1)
+	return (if fill >= 1 then 1000 else 0) + (if motherless then 100 else 0) + (if sameSpecies then 0 else 10) + math.min(fill, 9)
+end
+
+-- Nid où naît un oeuf : le nid préféré s'il a de la place, sinon le meilleur nid du même habitat.
+-- Tous pleins : le moins plein quand même (débordement plutôt qu'une file d'attente).
+-- nil seulement si aucun nid compatible n'existe.
+function GrowthAndNestService.FindNestForEgg(speciesId: string, preferredId: number?, excludeId: number?): (number?, ServerTypes.NestData?)
+	local aquatic = isAquaticSpecies(speciesId)
+	local function eligible(id: number, nest: ServerTypes.NestData): boolean
+		return id ~= excludeId and nest.Destroyed ~= true and isAquaticNest(nest) == aquatic
+	end
+	if preferredId then
+		local preferred = GrowthAndNestService.ActiveNests[preferredId]
+		if preferred and eligible(preferredId, preferred) and countDependents(preferred) < capacityOf(preferred) then
+			return preferredId, preferred
+		end
+	end
+	local bestId: number? = nil
+	local bestNest: ServerTypes.NestData? = nil
+	local bestScore = math.huge
+	for id, nest in pairs(GrowthAndNestService.ActiveNests) do
+		if eligible(id, nest) then
+			local score = eggNestScore(countDependents(nest), capacityOf(nest), nest.MotherAlive == false, nest.SpeciesId == speciesId)
+			if score < bestScore then
+				bestId, bestNest, bestScore = id, nest, score
+			end
+		end
+	end
+	return bestId, bestNest
+end
+
+-- Panneau + vulnérabilité du coeur + oeufs visibles.
 function GrowthAndNestService.RefreshNestDisplay(ownerUserId: number)
 	local nest = GrowthAndNestService.ActiveNests[ownerUserId]
 	if not nest or not nest.Model or not nest.Model.PrimaryPart then
 		return
 	end
-	local owner = if nest.IsNpc then nil else Players:GetPlayerByUserId(ownerUserId)
-	local species = InsectData[nest.SpeciesId]
-	local ownerName = if nest.IsNpc
-		then (nest.DisplayName or "PNJ") .. (if nest.MotherAlive == false then " — sans mère" else "")
-		elseif owner then owner.Name
-		else "?"
-	local build = nest.BuildLevel or 0
-	setNestLabel(
-		nest.Model.PrimaryPart,
-		string.format(
-			"%s de %s (%s)\n%d bébé(s) • Réserve : %d%s",
-			nest.Style or "Nid",
-			ownerName,
-			if species then species.Name else nest.SpeciesId,
-			countDependents(nest),
-			math.floor(nest.StoredFood),
-			if (nest.BuildPoints or 0) > 0 then string.format(" • Construit : niv %d (%d pts)", build, nest.BuildPoints or 0) else ""
-		)
-	)
+	local heartModel = nest.Heart and nest.Heart.Parent
+	if heartModel then
+		heartModel:SetAttribute("Vulnerable", isVulnerable(nest))
+	end
+	updateNestLabel(nest)
+	refreshEggs(nest)
 end
 
 -- Biome d'une position (un biome par quadrant, le Chêne au centre : voir WorldLayout).
@@ -500,18 +781,17 @@ local function biomeNameAt(position: Vector3): string
 	return if position.X >= 0 then "Rochers arides" else "Prairie fleurie"
 end
 
--- shortcut: Biome n'est pas déclaré dans ServerTypes.NestSummary (fichier hors périmètre), l'y ajouter.
-local function withBiome(summary: ServerTypes.NestSummary, position: Vector3): ServerTypes.NestSummary
-	(summary :: any).Biome = biomeNameAt(position)
-	return summary
-end
-
 function GrowthAndNestService.GetNestSummaries(): { ServerTypes.NestSummary }
 	local summaries: { ServerTypes.NestSummary } = {}
+	-- Pas de RemoveNest pendant le pairs : la reprise par une nourrice (RekeyNest) ajoute une clé.
+	local stale: { number } = {}
 	for ownerUserId, nest in pairs(GrowthAndNestService.ActiveNests) do
+		local heart = nest.Heart
+		local health = if heart then heart.Health else 0
+		local maxHealth = if heart then heart.MaxHealth else 1
 		-- Nid PNJ : pas de joueur propriétaire, il persiste même quand sa Maman est morte.
 		if nest.IsNpc then
-			table.insert(summaries, withBiome({
+			table.insert(summaries, {
 				OwnerUserId = ownerUserId,
 				-- Suffixe dans le nom : le menu de spawn l'affiche sans changement client.
 				OwnerName = (nest.DisplayName or "PNJ") .. (if nest.MotherAlive == false then " — sans mère" else ""),
@@ -519,20 +799,31 @@ function GrowthAndNestService.GetNestSummaries(): { ServerTypes.NestSummary }
 				ChildCount = countDependents(nest),
 				IsNpc = true,
 				MotherAlive = nest.MotherAlive ~= false,
-			}, nest.Position))
+				Capacity = capacityOf(nest),
+				Health = health,
+				MaxHealth = maxHealth,
+				Biome = biomeNameAt(nest.Position),
+			})
 			continue
 		end
 		local ownerPlayer = Players:GetPlayerByUserId(ownerUserId)
 		if ownerPlayer then
-			table.insert(summaries, withBiome({
+			table.insert(summaries, {
 				OwnerUserId = ownerUserId,
 				OwnerName = ownerPlayer.Name,
 				SpeciesId = nest.SpeciesId,
 				ChildCount = countDependents(nest),
-			}, nest.Position))
+				Capacity = capacityOf(nest),
+				Health = health,
+				MaxHealth = maxHealth,
+				Biome = biomeNameAt(nest.Position),
+			})
 		else
-			GrowthAndNestService.RemoveNest(ownerUserId)
+			table.insert(stale, ownerUserId)
 		end
+	end
+	for _, ownerUserId in ipairs(stale) do
+		GrowthAndNestService.RemoveNest(ownerUserId)
 	end
 	return summaries
 end
@@ -672,10 +963,9 @@ local function growPlayer(player: Player, seasonInfo: SeasonConfig.SeasonInfo, n
 
 	local hunger = (player:GetAttribute("Hunger") :: number?) or 0
 	local thirst = (player:GetAttribute("Thirst") :: number?) or 0
-	-- Un cocon immobile ne peut pas manger : sa croissance ne dépend plus de la faim/soif.
-	if (hunger < 20 or thirst < 20) and player:GetAttribute("Stage") ~= "Cocon" then
-		return
-	end
+	-- Affamé : la croissance ralentit (jamais bloquée, le bébé reste jouable). Un cocon immobile ne
+	-- peut pas manger : sa croissance ne dépend plus de la faim/soif.
+	local starving = (hunger < 20 or thirst < 20) and player:GetAttribute("Stage") ~= "Cocon"
 
 	local growth = (player:GetAttribute("Growth") :: number?) or 0
 	if growth >= GameConstants.STAGE_THRESHOLDS.MAX_GROWTH then
@@ -702,6 +992,9 @@ local function growPlayer(player: Player, seasonInfo: SeasonConfig.SeasonInfo, n
 		if fedUntil and fedUntil > now then
 			rate *= NEST_FED_GROWTH_MULTIPLIER
 		end
+	end
+	if starving then
+		rate *= GameConstants.STARVING_GROWTH_FACTOR
 	end
 
 	growth = math.clamp(growth + rate * GROWTH_TICK_SECONDS, 0, thresholds.MAX_GROWTH)
@@ -746,6 +1039,11 @@ local function growPlayer(player: Player, seasonInfo: SeasonConfig.SeasonInfo, n
 		-- SetStage peut céder (WaitForChild) : ne bloque pas la boucle des autres joueurs.
 		task.spawn(EvolutionDomain.SetStage, player, speciesId, newStage)
 		GrowthAndNestService.StageChanged:Fire(player, newStage)
+		-- Un oeuf disparaît du nid à l'éclosion (et le compteur de bébés suit à l'âge adulte).
+		local nestId = player:GetAttribute("OwnerNestUserId") :: number?
+		if nestId then
+			GrowthAndNestService.RefreshNestDisplay(nestId)
+		end
 	end
 	if growth >= GameConstants.STAGE_THRESHOLDS.MAX_GROWTH and previousGrowth < GameConstants.STAGE_THRESHOLDS.MAX_GROWTH then
 		notify(player, "Croissance maximale ! Vous pouvez fonder votre colonie (bouton « Fonder une colonie »).", "info")
@@ -753,6 +1051,12 @@ local function growPlayer(player: Player, seasonInfo: SeasonConfig.SeasonInfo, n
 end
 
 function GrowthAndNestService.Start()
+	-- Auto-vérification du classement des nids d'accueil (FindNestForEgg).
+	assert(eggNestScore(0, 6, true, false) < eggNestScore(6, 6, false, true), "nid libre avant nid plein")
+	assert(eggNestScore(5, 6, false, false) < eggNestScore(0, 6, true, true), "mère vivante avant nid sans mère")
+	assert(eggNestScore(5, 6, false, true) < eggNestScore(0, 6, false, false), "même espèce avant autre espèce")
+	assert(eggNestScore(7, 6, false, true) < eggNestScore(12, 6, false, true), "débordement : le moins plein")
+
 	createAINests()
 
 	task.spawn(function()
@@ -768,6 +1072,23 @@ function GrowthAndNestService.Start()
 				local ok, err = pcall(growPlayer, player, seasonInfo, now)
 				if not ok then
 					warn("[GrowthAndNestService] " .. player.Name .. " : " .. tostring(err))
+				end
+			end
+
+			-- Coeur du nid : se régénère tant qu'une mère est présente (non vulnérable).
+			for _, nest in pairs(GrowthAndNestService.ActiveNests) do
+				local heart = nest.Heart
+				-- Vulnérabilité recalculée : elle dépend aussi des autres nids (dernier nid de l'habitat).
+				local heartModel = heart and heart.Parent
+				if heartModel then
+					local vulnerable = isVulnerable(nest)
+					if heartModel:GetAttribute("Vulnerable") ~= vulnerable then
+						heartModel:SetAttribute("Vulnerable", vulnerable)
+						updateNestLabel(nest)
+					end
+				end
+				if heart and nest.MotherAlive ~= false and heart.Health > 0 and heart.Health < heart.MaxHealth then
+					heart.Health = math.min(heart.MaxHealth, heart.Health + heart.MaxHealth * GameConstants.NEST_REGEN_FRACTION_PER_SECOND * GROWTH_TICK_SECONDS)
 				end
 			end
 		end

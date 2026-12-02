@@ -19,6 +19,10 @@ export type NestData = {
 	BuildPoints: number?, -- matériaux déposés (NestBuildingService)
 	BuildLevel: number?, -- niveau de construction atteint (0..4)
 	Materials: { [string]: number }?, -- stock de matériaux du nid (mode construction)
+	Capacity: number?, -- places de bébés (défaut GameConstants.NEST_CAPACITY)
+	Heart: Humanoid?, -- coeur du nid (Model "CoeurDuNid" tagué "NestHeart") : PV du nid
+	Permanent: boolean?, -- nid de site / Studio PNJ : ne disparaît jamais simplement (id stable)
+	Destroyed: boolean?, -- vrai une fois le nid détruit (coeur à 0 PV)
 }
 
 export type NestSummary = {
@@ -28,6 +32,10 @@ export type NestSummary = {
 	ChildCount: number,
 	IsNpc: boolean?,
 	MotherAlive: boolean?, -- nid PNJ : false si sa Maman est morte
+	Capacity: number,
+	Health: number, -- PV du coeur du nid (0 / 1 si absent)
+	MaxHealth: number,
+	Biome: string?,
 }
 
 export type PlayerSurvivalProfile = {

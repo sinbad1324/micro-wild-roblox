@@ -24,6 +24,9 @@ type NestSummary = {
 	ChildCount: number,
 	IsNpc: boolean?,
 	MotherAlive: boolean?,
+	Capacity: number,
+	Health: number,
+	MaxHealth: number,
 	Biome: string?,
 }
 
@@ -976,9 +979,14 @@ function SpawnMenuView.Mount()
 			end
 			return a.OwnerUserId < b.OwnerUserId
 		end)
-		local parts = table.create(#sorted)
+		-- Revendiquer un nid orphelin = même déblocage/recharge que l'onglet Maman (le serveur revérifie).
+		local canClaim = motherUnlockState() == true and motherCooldownLeft() <= 0
+		local parts = table.create(#sorted + 1)
+		table.insert(parts, tostring(canClaim))
 		for _, summary in ipairs(sorted) do
-			table.insert(parts, string.format("%s:%s:%s:%s:%s:%s", tostring(summary.OwnerUserId), tostring(summary.ChildCount), tostring(summary.MotherAlive), tostring(summary.SpeciesId), tostring(summary.OwnerName), tostring(summary.Biome)))
+			local maxHealth = math.max(tonumber(summary.MaxHealth) or 1, 1)
+			local healthTenth = math.floor((tonumber(summary.Health) or 0) / maxHealth * 10)
+			table.insert(parts, string.format("%s:%s:%s:%s:%s:%s:%s:%d", tostring(summary.OwnerUserId), tostring(summary.ChildCount), tostring(summary.MotherAlive), tostring(summary.SpeciesId), tostring(summary.OwnerName), tostring(summary.Biome), tostring(summary.Capacity), healthTenth))
 		end
 		local signature = table.concat(parts, "|")
 		if signature == lastNestSignature then
@@ -999,13 +1007,18 @@ function SpawnMenuView.Mount()
 			local dietColor = if speciesInfo then (DIET_COLORS[speciesInfo.Diet] or Colors.Accent) else Colors.Accent
 
 			local isNpc = summary.IsNpc == true
+			local orphan = isNpc and summary.MotherAlive == false
+			local childCount = tonumber(summary.ChildCount) or 0
+			local capacity = tonumber(summary.Capacity) or 0
+			local full = capacity > 0 and childCount >= capacity
+			local idleColor = if full then Colors.Track else Colors.Card
 			local row = Instance.new("TextButton")
 			row.Name = "Nest"
 			row.AutoButtonColor = false
-			row.BackgroundColor3 = Colors.Card
+			row.BackgroundColor3 = idleColor
 			row.BorderSizePixel = 0
 			row.LayoutOrder = index
-			row.Size = UDim2.new(1, 0, 0, 62)
+			row.Size = UDim2.new(1, 0, 0, 70)
 			row.Text = ""
 			row.Parent = nestListContainer
 			UiTheme.Corner(row, 10)
@@ -1063,11 +1076,29 @@ function SpawnMenuView.Mount()
 			local biomeName = summary.Biome
 			local biome = if typeof(biomeName) == "string" then "  ·  📍 " .. biomeName else ""
 			ownerLabel.Text = string.format(
-				"👑 %s  ·  🥚 %d bébé(s)%s",
+				"👑 %s  ·  🥚 %d/%d%s",
 				tostring(summary.OwnerName),
-				tonumber(summary.ChildCount) or 0,
+				childCount,
+				capacity,
 				biome
 			)
+
+			-- Fine barre de PV du nid (le cœur n'est attaquable que sans mère).
+			local hpTrack = Instance.new("Frame")
+			hpTrack.Name = "Health"
+			hpTrack.Position = UDim2.fromOffset(66, 55)
+			hpTrack.Size = UDim2.new(1, -194, 0, 4)
+			hpTrack.BackgroundColor3 = Colors.PanelDeep
+			hpTrack.BorderSizePixel = 0
+			hpTrack.Parent = row
+			UiTheme.Corner(hpTrack, 2)
+			local hpRatio = math.clamp((tonumber(summary.Health) or 0) / math.max(tonumber(summary.MaxHealth) or 1, 1), 0, 1)
+			local hpFill = Instance.new("Frame")
+			hpFill.Size = UDim2.fromScale(hpRatio, 1)
+			hpFill.BackgroundColor3 = if orphan then Colors.Danger elseif hpRatio < 0.4 then Colors.Warning else Colors.Accent
+			hpFill.BorderSizePixel = 0
+			hpFill.Parent = hpTrack
+			UiTheme.Corner(hpFill, 2)
 
 			local joinLabel = UiTheme.Label(row, Enum.Font.GothamBold, 13, Colors.AccentDark)
 			joinLabel.AnchorPoint = Vector2.new(1, 0.5)
@@ -1077,21 +1108,68 @@ function SpawnMenuView.Mount()
 			joinLabel.BackgroundColor3 = Colors.Accent
 			joinLabel.TextXAlignment = Enum.TextXAlignment.Center
 			joinLabel.Text = "Rejoindre"
-			if isNpc and summary.MotherAlive == false then
+			if full then
+				joinLabel.Text = "Complet"
+				joinLabel.BackgroundColor3 = Colors.PanelDeep
+				joinLabel.TextColor3 = Colors.Muted
+			elseif orphan then
 				joinLabel.Text = "Sans mère"
 				joinLabel.BackgroundColor3 = Colors.Track
 				joinLabel.TextColor3 = Colors.Muted
 			end
 			UiTheme.Corner(joinLabel, 8)
 
+			if orphan and canClaim then
+				-- Deux boutons empilés : "Sans mère/Complet" en haut, revendication dorée en bas.
+				joinLabel.AnchorPoint = Vector2.new(1, 0)
+				joinLabel.Position = UDim2.new(1, -12, 0, 7)
+				joinLabel.Size = UDim2.fromOffset(104, 24)
+				local claimButton = Instance.new("TextButton")
+				claimButton.Name = "Claim"
+				claimButton.AnchorPoint = Vector2.new(1, 1)
+				claimButton.Position = UDim2.new(1, -12, 1, -7)
+				claimButton.Size = UDim2.fromOffset(104, 28)
+				claimButton.AutoButtonColor = false
+				claimButton.BackgroundColor3 = Colors.Gold
+				claimButton.BorderSizePixel = 0
+				claimButton.Font = Enum.Font.GothamBold
+				claimButton.TextColor3 = Colors.GoldDark
+				claimButton.TextScaled = true
+				claimButton.Text = "👑 Devenir sa Maman"
+				claimButton.Parent = row
+				local claimText = Instance.new("UITextSizeConstraint")
+				claimText.MaxTextSize = 12
+				claimText.Parent = claimButton
+				UiTheme.Corner(claimButton, 8)
+				UiTheme.Padding(claimButton, 4, 2)
+				UiTheme.BindButtonFX(claimButton)
+				claimButton.MouseButton1Click:Connect(function()
+					if joinLocked or confirmLocked then
+						return
+					end
+					joinLocked = true
+					pendingMode = "Mother"
+					claimButton.Text = "…"
+					Remotes.Get("RequestClaimNest"):FireServer(summary.OwnerUserId)
+					task.delay(1, function()
+						joinLocked = false
+						if claimButton.Parent then
+							claimButton.Text = "👑 Devenir sa Maman"
+						end
+					end)
+				end)
+			end
+
 			row.MouseEnter:Connect(function()
-				UiTheme.Tween(row, 0.14, { BackgroundColor3 = Colors.CardHover })
+				if not full then
+					UiTheme.Tween(row, 0.14, { BackgroundColor3 = Colors.CardHover })
+				end
 			end)
 			row.MouseLeave:Connect(function()
-				UiTheme.Tween(row, 0.14, { BackgroundColor3 = Colors.Card })
+				UiTheme.Tween(row, 0.14, { BackgroundColor3 = idleColor })
 			end)
 			row.MouseButton1Click:Connect(function()
-				if joinLocked or confirmLocked then
+				if full or joinLocked or confirmLocked then
 					return
 				end
 				joinLocked = true
@@ -1130,7 +1208,7 @@ function SpawnMenuView.Mount()
 
 	-- ---------- Onglets ----------
 	local SUBTITLES: { [MenuMode]: string } = {
-		Species = "Chaque vie commence dans un œuf : restez au chaud, puis mangez pour grandir.",
+		Species = "Insectes : votre œuf est déposé par le serveur dans un nid avec une Maman. Animaux : naissance adulte.",
 		Nest = "Naissez dans le nid d'une Maman (joueur ou PNJ) : elle vous nourrit et vous protège.",
 		Mother = "Naissez adulte à 100% et fondez votre colonie près du nid de votre espèce.",
 	}
@@ -1156,6 +1234,9 @@ function SpawnMenuView.Mount()
 
 		subtitle.Text = SUBTITLES[newMode]
 		refreshConfirmText()
+		if newMode == "Nest" and latestSummaries then
+			renderNestList(latestSummaries) -- la recharge Maman a pu expirer : boutons "Devenir sa Maman"
+		end
 	end
 	speciesTabButton.MouseButton1Click:Connect(function()
 		showTab("Species")
@@ -1236,6 +1317,10 @@ function SpawnMenuView.Mount()
 			screenGui.Enabled = true
 			confirmPulse:Play()
 			local reopenMode = lastConfirmedMode
+			-- Dernier rôle sauvegardé (ProgressionService) : une Maman rouvre sur l'onglet Maman.
+			if reopenMode == "Species" and player:GetAttribute("LastRole") == "Maman" then
+				reopenMode = "Mother"
+			end
 			if (reopenMode == "Mother" and (motherUnlockState() ~= true or motherCooldownLeft() > 0))
 				or (reopenMode == "Nest" and (latestSummaries == nil or #(latestSummaries :: { NestSummary }) == 0))
 			then

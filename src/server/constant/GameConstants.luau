@@ -70,6 +70,16 @@ local GameConstants = {
 	NPC_MOTHER_RESPAWN_SECONDS = 180,
 	NPC_MOTHER_ACTIVE_RANGE = 250, -- au-delà : IA endormie à 1 Hz, sans raycast
 
+	-- Naissance obligatoire au nid (GrowthAndNestService) : places, coeur du nid, relais de nourrice.
+	NEST_CAPACITY = 6, -- bébés dépendants max par nid (au-delà : débordement dans le nid le moins plein)
+	NEST_MAX_HEALTH = 600, -- PV du coeur du nid (attaquable seulement sans mère)
+	NEST_REGEN_FRACTION_PER_SECOND = 0.01, -- régénération du coeur tant qu'une mère est là
+	NEST_HEART_HIT_RADIUS = 4,
+	NPC_TAKEOVER_SECONDS = 30, -- fenêtre de vulnérabilité avant l'arrivée d'une nourrice PNJ
+	NEST_REBUILD_SECONDS = 300, -- un nid de site PNJ détruit est reconstruit après ce délai
+	STARVING_GROWTH_FACTOR = 0.3, -- faim/soif < 20 : la croissance ralentit au lieu de s'arrêter
+	NEST_RATION_THRESHOLD = 25, -- sous ce seuil, le nid donne une ration de survie à ses bébés
+
 	FOOD_RESPAWN_SECONDS = 75,
 	BITE_RANGE = 7,
 	BITE_COOLDOWN = 0.8,

@@ -110,6 +110,10 @@ function DamageService.ApplyDamage(victimCharacter: Model, rawAmount: number, so
 		then
 			return false
 		end
+		-- Coeur de nid (tag NestHeart) protégé dès qu'une Maman est là : coupe aussi le poison posé avant.
+		if victimCharacter:GetAttribute("Vulnerable") == false then
+			return false
+		end
 	end
 
 	-- Armure active temporaire (ex: Coccinelle "RepliSousCarapace") posée en attribut par

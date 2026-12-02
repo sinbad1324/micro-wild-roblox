@@ -12,6 +12,9 @@
 --   Defend : mord un joueur hors famille qui attaque la Maman ou un bébé de la famille près du nid
 --   Flee   : se réfugie au nid quand un animal géant approche
 -- Morte : carcasse + réapparition après NPC_MOTHER_RESPAWN_SECONDS ; le nid et la famille restent.
+-- Nids Studio : Models tagués "Nest" (attribut SpeciesId) chargés avant les SITES, chacun avec sa Reine.
+-- Reprise : une Maman joueuse morte/partie laisse son nid à une "Nourrice" PNJ (NestOrphanedHook) qui
+-- arrive après NPC_TAKEOVER_SECONDS ; un site détruit est reconstruit après NEST_REBUILD_SECONDS.
 -- Sommeil/LOD : sans joueur à NPC_MOTHER_ACTIVE_RANGE, IA à 1 Hz sans raycast ; sinon décisions à
 -- 10 Hz, sol à 5 Hz et CFrame interpolé à chaque frame (les Roots ancrées ne sont pas interpolées
 -- par les clients).
@@ -63,6 +66,8 @@ local BITE_COOLDOWN = 1.5
 local BITE_DAMAGE_FACTOR = 0.6
 local MIN_SITE_SPACING = 40
 local MAX_STEP_HEIGHT = 6 -- au-delà, le "sol" trouvé est un obstacle (personnage, rocher...)
+-- Nid de nourrice sans bébé en jeu : fermé après ce délai (un bébé mort peut renaître/revenir avant).
+local NURSE_EMPTY_GRACE_SECONDS = 90
 
 type Mode = "Idle" | "Forage" | "Return" | "Feed" | "Defend" | "Flee" | "Dead"
 
@@ -97,6 +102,7 @@ type Mother = {
 	ThinkAcc: number,
 	RayAcc: number,
 	FarAcc: number,
+	EmptySince: number?, -- nourrice : instant depuis lequel le nid n'a plus aucun bébé en jeu
 }
 
 type Site = { Species: string, Center: Vector3, MinRadius: number, MaxRadius: number, Angle: number, Aquatic: boolean }
@@ -118,6 +124,13 @@ local SITES: { Site } = {
 }
 
 local mothers: { Mother } = {}
+-- Index PNJ suivant (nids Studio, puis nourrices) : ids NPC_NEST_ID_BASE - index et FamilyId
+-- "NpcNest_<index>" jamais en collision avec SITES.
+local nextIndex = #SITES + 1
+-- Index PNJ d'origine de chaque nid (site, Studio...) : un nid revendiqué puis repris par une
+-- nourrice retrouve son id stable (HomeNestId sauvegardé, reconstruction des sites).
+local npcIndexOf: { [ServerTypes.NestData]: number } = {}
+setmetatable(npcIndexOf, { __mode = "k" })
 local motherFolder: Folder? = nil
 -- Caches réévalués à PRESENCE_SECONDS (aucune allocation dans la boucle par frame).
 local playerRoots: { BasePart } = {}
@@ -406,7 +419,8 @@ onDeath = function(m: Mother, model: Model)
 	Remotes.Get("NestListChanged"):FireAllClients(GrowthAndNestService.GetNestSummaries())
 	notifyFamily(m, m.DisplayName .. " est morte ! Le nid tient bon jusqu'à son retour.")
 	task.delay(GameConstants.NPC_MOTHER_RESPAWN_SECONDS, function()
-		if GrowthAndNestService.ActiveNests[m.NestId] ~= m.Nest then
+		-- Nid revendiqué/détruit, ou fiche retirée par pruneMothers : pas de corps sans IA.
+		if GrowthAndNestService.ActiveNests[m.NestId] ~= m.Nest or not table.find(mothers, m) then
 			return
 		end
 		local spawned, spawnErr = pcall(spawnMotherBody, m)
@@ -856,6 +870,243 @@ local function onHeartbeat(dt: number)
 end
 
 -- ============================================================
+-- Fiches de Mamans : création, reprise de nid, nettoyage
+-- ============================================================
+
+local function newMother(index: number, nestId: number, nest: ServerTypes.NestData, speciesId: string, displayName: string, aquatic: boolean, ground: Vector3): Mother
+	npcIndexOf[nest] = index
+	return {
+		Index = index,
+		NestId = nestId,
+		Nest = nest,
+		SpeciesId = speciesId,
+		DisplayName = displayName,
+		Aquatic = aquatic,
+		Model = nil,
+		Root = nil,
+		Humanoid = nil,
+		HalfHeight = 1,
+		Position = ground,
+		GroundY = ground.Y,
+		Heading = Vector3.new(0, 0, -1),
+		Goal = nil,
+		Speed = 0,
+		Mode = "Idle",
+		ModeSince = 0,
+		Timer = 0,
+		-- Départs étalés : les Mamans ne partent pas toutes chercher à manger en même temps.
+		-- Borné : les index des nourrices ne font que croître au fil des reprises.
+		NextForageAt = os.clock() + 5 + (index % #SITES) * 3,
+		FoodNode = nil,
+		Carrying = 0,
+		Target = nil,
+		DefendFrom = ground,
+		NotifiedAt = 0,
+		DryPosition = ground,
+		NextBiteAt = 0,
+		Near = false,
+		-- Phases étalées par index (nombre d'or) : les Mamans ne tiquent pas toutes sur la même frame.
+		ThinkAcc = ((index * 0.618) % 1) * THINK_SECONDS,
+		RayAcc = ((index * 0.382) % 1) * GROUND_RAY_SECONDS,
+		FarAcc = ((index * 0.618) % 1) * FAR_TICK_SECONDS,
+		EmptySince = nil,
+	}
+end
+
+-- Seules les espèces "Aquatique" vivent sous l'eau (même règle que GrowthAndNestService.isAquaticNest) :
+-- une nourrice Libellule marche au sol, sinon elle chercherait sa nourriture au fond de la mare.
+local function isAquaticMother(speciesId: string): boolean
+	local species = InsectData[speciesId]
+	return species ~= nil and species.Category == "Aquatique"
+end
+
+-- Retire la fiche (et le corps) d'une Maman : l'IA et les réapparitions en attente s'arrêtent.
+local function dropMother(i: number)
+	local m = mothers[i]
+	table.remove(mothers, i)
+	local model = m.Model
+	m.Model = nil
+	m.Root = nil
+	m.Humanoid = nil
+	if model then
+		model:Destroy()
+	end
+end
+
+-- Même règle que CountDependents (adoptOrphanNest) : les ex-bébés adultes ne retiennent pas le nid.
+local function hasBabyInGame(nest: ServerTypes.NestData): boolean
+	for _, child in ipairs(nest.Children) do
+		if child.Parent and child:GetAttribute("CanLeaveNest") ~= true then
+			return true
+		end
+	end
+	return false
+end
+
+-- Nid permanent (site ou Studio) détruit : reconstruit au même endroit (même index/espèce, donc même
+-- id) après NEST_REBUILD_SECONDS, en nid généré. Emplacement pris entre-temps : nouvel essai plus tard.
+local function scheduleRebuild(index: number, speciesId: string, displayName: string, aquatic: boolean, ground: Vector3, capacity: number?)
+	task.delay(GameConstants.NEST_REBUILD_SECONDS, function()
+		local id = GameConstants.NPC_NEST_ID_BASE - index
+		if GrowthAndNestService.ActiveNests[id] ~= nil then
+			return
+		end
+		for _, other in pairs(GrowthAndNestService.ActiveNests) do
+			if flatDistance(other.Position, ground) < GameConstants.NEST_RADIUS * 2 then
+				scheduleRebuild(index, speciesId, displayName, aquatic, ground, capacity)
+				return
+			end
+		end
+		local ok, err = pcall(function()
+			local nestId, nest = GrowthAndNestService.RegisterNpcNest(index, speciesId, ground, displayName, nil, capacity)
+			local m = newMother(index, nestId, nest, speciesId, displayName, aquatic, ground)
+			table.insert(mothers, m)
+			spawnMotherBody(m)
+		end)
+		if not ok then
+			warn("[NpcMotherService] reconstruction " .. speciesId .. " : " .. tostring(err))
+		end
+	end)
+end
+
+-- Appelé à PRESENCE_SECONDS. Retire les fiches dont le nid n'est plus le leur (revendiqué par un
+-- joueur, détruit, retiré) et ferme les nids de nourrice restés sans bébé en jeu NURSE_EMPTY_GRACE_SECONDS.
+local function pruneMothers()
+	local removedNest = false
+	for i = #mothers, 1, -1 do
+		local m = mothers[i]
+		local nest = m.Nest
+		if GrowthAndNestService.ActiveNests[m.NestId] ~= nest then
+			dropMother(i)
+			-- Nids permanents seulement (un nid de nourrice détruit ne revient pas). Nom de Reine recalculé :
+			-- la fiche peut être celle d'une nourrice ayant repris l'index d'origine.
+			if nest.Destroyed == true and nest.Permanent then
+				local species = InsectData[m.SpeciesId]
+				local queenName = "Reine " .. (if species then species.Name else m.SpeciesId) .. " (PNJ)"
+				scheduleRebuild(m.Index, m.SpeciesId, queenName, m.Aquatic, nest.Position - Vector3.new(0, 2, 0), nest.Capacity)
+			end
+		elseif not nest.Permanent then
+			if hasBabyInGame(nest) then
+				m.EmptySince = nil
+			elseif not m.EmptySince then
+				m.EmptySince = os.clock()
+			elseif os.clock() - (m.EmptySince :: number) >= NURSE_EMPTY_GRACE_SECONDS then
+				-- Nid de nourrice abandonné : supprimé (IsNpc, donc pas de nouvelle reprise par le hook).
+				dropMother(i)
+				GrowthAndNestService.RemoveNest(m.NestId)
+				removedNest = true
+			end
+		end
+	end
+	if removedNest then
+		Remotes.Get("NestListChanged"):FireAllClients(GrowthAndNestService.GetNestSummaries())
+	end
+end
+
+-- Maman joueuse morte/partie (RemoveNest sans destruction) : le nid passe à une nourrice PNJ.
+-- Il reste vulnérable NPC_TAKEOVER_SECONDS, puis la nourrice arrive. Faux = nid détruit normalement.
+local function adoptOrphanNest(ownerUserId: number, nest: ServerTypes.NestData): boolean
+	if nest.IsNpc then
+		return false
+	end
+	-- Nid joueur vide : simplement détruit (pas d'accumulation de nids abandonnés).
+	if GrowthAndNestService.CountDependents(nest) == 0 and not nest.Permanent then
+		return false
+	end
+	-- Nid PNJ revendiqué puis abandonné : il reprend son index d'origine s'il est libre.
+	local index = npcIndexOf[nest]
+	if not index or GrowthAndNestService.ActiveNests[GameConstants.NPC_NEST_ID_BASE - index] ~= nil then
+		index = nextIndex
+		nextIndex += 1
+	end
+	local newId = GameConstants.NPC_NEST_ID_BASE - index
+	if not GrowthAndNestService.RekeyNest(ownerUserId, newId, "NpcNest_" .. tostring(index)) then
+		return false
+	end
+	-- Ancienne fiche de ce nid (Maman PNJ d'avant la revendication, pas encore nettoyée).
+	for i = #mothers, 1, -1 do
+		if mothers[i].Nest == nest then
+			dropMother(i)
+		end
+	end
+	local species = InsectData[nest.SpeciesId]
+	local displayName = "Nourrice " .. (if species then species.Name else nest.SpeciesId) .. " (PNJ)"
+	nest.IsNpc = true
+	nest.DisplayName = displayName
+	nest.MotherAlive = false -- fenêtre de vulnérabilité jusqu'à l'arrivée de la nourrice
+	GrowthAndNestService.RefreshNestDisplay(newId)
+	for _, child in ipairs(nest.Children) do
+		if child.Parent then
+			notify(child, "Votre Maman est partie : le nid est vulnérable, une nourrice arrive !", "warning")
+		end
+	end
+	local m = newMother(index, newId, nest, nest.SpeciesId, displayName, isAquaticMother(nest.SpeciesId), nest.Position - Vector3.new(0, 2, 0))
+	table.insert(mothers, m)
+	task.delay(GameConstants.NPC_TAKEOVER_SECONDS, function()
+		if GrowthAndNestService.ActiveNests[newId] ~= nest or not table.find(mothers, m) or m.Model then
+			return
+		end
+		local ok, err = pcall(spawnMotherBody, m)
+		if ok then
+			notifyFamily(m, displayName .. " est arrivée au nid.")
+		else
+			warn("[NpcMotherService] nourrice : " .. tostring(err))
+		end
+	end)
+	-- Différé : on est dans RemoveNest, parfois appelé depuis GetNestSummaries (pas de réentrance).
+	task.defer(function()
+		Remotes.Get("NestListChanged"):FireAllClients(GrowthAndNestService.GetNestSummaries())
+	end)
+	return true
+end
+
+-- Nids placés dans Studio (tag "Nest", Model avec PrimaryPart, attribut SpeciesId obligatoire ;
+-- optionnels Capacity, MaxHealth, DisplayName). Triés par chemin : index (et HomeNestId) stables.
+local function loadStudioNests(taken: { Vector3 })
+	local models: { Model } = {}
+	for _, instance in ipairs(CollectionService:GetTagged("Nest")) do
+		if instance:IsA("Model") and instance.PrimaryPart then
+			table.insert(models, instance)
+		elseif instance:IsA("Model") then
+			warn("[NpcMotherService] nid Studio sans PrimaryPart ignoré : " .. instance:GetFullName())
+		end
+	end
+	-- Avant tout RegisterNpcNest (qui déplace le modèle dans workspace.Nests et change son chemin).
+	table.sort(models, function(a: Model, b: Model): boolean
+		return a:GetFullName() < b:GetFullName()
+	end)
+	for _, model in ipairs(models) do
+		local speciesAttr = model:GetAttribute("SpeciesId")
+		local speciesId = if typeof(speciesAttr) == "string" then speciesAttr else ""
+		local species = InsectData[speciesId]
+		if not species or species.Category == "Animal" then
+			warn("[NpcMotherService] nid Studio " .. model:GetFullName() .. " : attribut SpeciesId invalide (insecte non-Animal attendu).")
+			continue
+		end
+		-- Index consommé même en cas d'échec : ids identiques d'un serveur à l'autre.
+		local index = nextIndex
+		nextIndex += 1
+		local capacityAttr = model:GetAttribute("Capacity")
+		local capacity = if typeof(capacityAttr) == "number" and capacityAttr >= 1 then math.floor(capacityAttr) else nil
+		local nameAttr = model:GetAttribute("DisplayName")
+		local displayName = if typeof(nameAttr) == "string" and nameAttr ~= "" then nameAttr else "Reine " .. species.Name .. " (PNJ)"
+		-- Bas de la pièce de base (pas son centre) : une reconstruction générée part de ce sol (Position - 2).
+		local base = model.PrimaryPart :: BasePart
+		local ground = base.Position - Vector3.new(0, base.Size.Y / 2, 0)
+		table.insert(taken, ground)
+		local ok, err = pcall(function()
+			local nestId, nest = GrowthAndNestService.RegisterNpcNest(index, speciesId, ground, displayName, model, capacity)
+			local m = newMother(index, nestId, nest, speciesId, displayName, isAquaticMother(speciesId), ground)
+			table.insert(mothers, m)
+			spawnMotherBody(m)
+		end)
+		if not ok then
+			warn("[NpcMotherService] nid Studio " .. speciesId .. " : " .. tostring(err))
+		end
+	end
+end
+
+-- ============================================================
 -- API
 -- ============================================================
 
@@ -909,7 +1160,12 @@ function NpcMotherService.Start()
 		end
 	end
 
+	-- Reprise des nids de Mamans joueuses par une nourrice PNJ (appelé par RemoveNest).
+	GrowthAndNestService.NestOrphanedHook = adoptOrphanNest
+
 	-- Nids enregistrés de façon synchrone : la première diffusion du menu de spawn les contient.
+	-- Nids Studio d'abord : les SITES s'en écartent via `taken`.
+	loadStudioNests(taken)
 	for index, site in ipairs(SITES) do
 		local species = InsectData[site.Species]
 		if not species then
@@ -924,40 +1180,7 @@ function NpcMotherService.Start()
 			table.insert(taken, ground)
 			local displayName = "Reine " .. species.Name .. " (PNJ)"
 			local nestId, nest = GrowthAndNestService.RegisterNpcNest(index, site.Species, ground, displayName)
-			local m: Mother = {
-				Index = index,
-				NestId = nestId,
-				Nest = nest,
-				SpeciesId = site.Species,
-				DisplayName = displayName,
-				Aquatic = site.Aquatic,
-				Model = nil,
-				Root = nil,
-				Humanoid = nil,
-				HalfHeight = 1,
-				Position = ground,
-				GroundY = ground.Y,
-				Heading = Vector3.new(0, 0, -1),
-				Goal = nil,
-				Speed = 0,
-				Mode = "Idle",
-				ModeSince = 0,
-				Timer = 0,
-				-- Départs étalés : les Mamans ne partent pas toutes chercher à manger en même temps.
-				NextForageAt = os.clock() + 5 + index * 3,
-				FoodNode = nil,
-				Carrying = 0,
-				Target = nil,
-				DefendFrom = ground,
-				NotifiedAt = 0,
-				DryPosition = ground,
-				NextBiteAt = 0,
-				Near = false,
-				-- Phases étalées par index (nombre d'or) : les Mamans ne tiquent pas toutes sur la même frame.
-				ThinkAcc = ((index * 0.618) % 1) * THINK_SECONDS,
-				RayAcc = ((index * 0.382) % 1) * GROUND_RAY_SECONDS,
-				FarAcc = ((index * 0.618) % 1) * FAR_TICK_SECONDS,
-			}
+			local m = newMother(index, nestId, nest, site.Species, displayName, site.Aquatic, ground)
 			table.insert(mothers, m)
 			spawnMotherBody(m)
 		end)
@@ -972,6 +1195,10 @@ function NpcMotherService.Start()
 			local ok, err = pcall(refreshPresence)
 			if not ok then
 				warn("[NpcMotherService] présence : " .. tostring(err))
+			end
+			local pruned, pruneErr = pcall(pruneMothers)
+			if not pruned then
+				warn("[NpcMotherService] nettoyage : " .. tostring(pruneErr))
 			end
 		end
 	end)

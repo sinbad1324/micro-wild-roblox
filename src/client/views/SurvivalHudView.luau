@@ -529,7 +529,7 @@ function SurvivalHudView.Mount()
 		if stage == "Oeuf" and growth == 0 and player:GetAttribute("HasConfirmedSpawn") ~= true then
 			hint = "🥚 Choisissez une espèce ou un nid pour éclore"
 		elseif starving and stage ~= "Cocon" and growth < 100 then
-			hint = "⚠ Croissance en pause : mangez et buvez !"
+			hint = "⚠ Croissance ralentie (faim/soif)"
 			hintColor = Colors.Warning
 		elseif growth < STAGE_LARVE then
 			hint = string.format("Prochain stade : Larve à %d%%", STAGE_LARVE)

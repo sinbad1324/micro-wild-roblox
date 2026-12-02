@@ -24,6 +24,7 @@ local WorldFxController = require(playerScripts.controllers.WorldFxController)
 local BuildModeController = require(playerScripts.controllers.BuildModeController)
 local EvolutionChoiceController = require(playerScripts.controllers.EvolutionChoiceController)
 local SfxController = require(playerScripts.controllers.SfxController)
+local HatchCinematicController = require(playerScripts.controllers.HatchCinematicController)
 
 -- Les RemoteEvents sont créés par ServerBootstrap au boot ; on attend qu'ils existent avant de
 -- câbler quoi que ce soit qui en dépend.
@@ -40,6 +41,7 @@ CombatFxController.Start()
 InsectAnimationController.Start()
 AnimalAnimationController.Start()
 CameraController.Start()
+HatchCinematicController.Start() -- met CameraController en pause pendant ses plans
 WorldFxController.Start()
 BuildModeController.Start()
 EvolutionChoiceController.Start()

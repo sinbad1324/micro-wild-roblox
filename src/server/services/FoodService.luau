@@ -23,6 +23,7 @@ local GameConstants = require(ServerScriptService.constant.GameConstants)
 local GrowthAndNestService = require(ServerScriptService.services.GrowthAndNestService)
 local StatusEffectService = require(ServerScriptService.services.StatusEffectService)
 local ProgressionService = require(ServerScriptService.services.ProgressionService)
+local ServerTypes = require(ServerScriptService.types.ServerTypes)
 
 local FoodService = {}
 
@@ -77,6 +78,10 @@ local nibbleFxParts: { [Player]: Part } = {}
 local nibbleFxStopAt: { [Player]: number } = {}
 -- Anti-spam du toast "réserve du nid vide" (1 par minute et par bébé).
 local emptyNestNotifiedAt: { [Player]: number } = {}
+-- Anti-spam du toast "ration du nid" (1 par minute et par bébé).
+local rationNotifiedAt: { [Player]: number } = {}
+-- Anti-spam de RequestFeedLarva (Maman joueuse) : 1 demande par 0.4 s.
+local lastFeedRequest: { [Player]: number } = {}
 
 local function notify(player: Player, message: string, kind: string)
 	Remotes.Get("NotifyClient"):FireClient(player, message, kind)
@@ -724,10 +729,58 @@ local function getRootPosition(player: Player): Vector3?
 	return if root then root.Position else nil
 end
 
+-- Un repas pris dans la réserve du nid (NEST_FEED_COST). `full` : vrai repas donné par une Maman
+-- (PNJ vivante ou joueuse via RequestFeedLarva) : croissance x1.5 pendant 30 s et gelée royale.
+-- Sinon simple ration de survie, sans bonus. Faux si la réserve est vide.
+local function feedBaby(nest: ServerTypes.NestData, child: Player, full: boolean): boolean
+	if nest.StoredFood < NEST_FEED_COST then
+		return false
+	end
+	nest.StoredFood -= NEST_FEED_COST
+	local hunger = (child:GetAttribute("Hunger") :: number?) or 0
+	local thirst = (child:GetAttribute("Thirst") :: number?) or 0
+	local now = os.clock()
+	-- Seules les larves (et mues) profitent du bonus (et des toasts).
+	local stage = child:GetAttribute("Stage")
+	local canBoost = stage == "Larve" or stage == "Mue"
+	if full then
+		child:SetAttribute("Hunger", math.min(100, hunger + 25))
+		child:SetAttribute("Thirst", math.min(100, thirst + 20))
+		-- Toast seulement à l'ouverture de la fenêtre (au plus 1 toutes les 30 s).
+		local prev = child:GetAttribute("NestFedUntil") :: number?
+		if canBoost and (not prev or prev <= now) then
+			local who = if nest.IsNpc then (nest.DisplayName or "Maman") else "Maman"
+			notify(child, who .. " vous nourrit : croissance x1.5 pendant 30 s", "info")
+		end
+		child:SetAttribute("NestFedUntil", now + 30)
+		-- Larve souvent nourrie au nid = gelée royale (caste Reine, EvolutionTraits).
+		if canBoost then
+			child:SetAttribute("RoyalJelly", ((child:GetAttribute("RoyalJelly") :: number?) or 0) + 1)
+		end
+	else
+		child:SetAttribute("Hunger", math.min(100, hunger + 15))
+		child:SetAttribute("Thirst", math.min(100, thirst + 12))
+		if canBoost and now - (rationNotifiedAt[child] or -math.huge) > 60 then
+			rationNotifiedAt[child] = now
+			notify(child, "Ration du nid : personne ne vous nourrit, vous grandissez lentement.", "info")
+		end
+	end
+	return true
+end
+
+local function needsMeal(player: Player): boolean
+	local hunger = (player:GetAttribute("Hunger") :: number?) or 0
+	local thirst = (player:GetAttribute("Thirst") :: number?) or 0
+	return hunger < 75 or thirst < 75
+end
+
 local function nestTick()
 	for ownerUserId, nest in pairs(GrowthAndNestService.ActiveNests) do
 		-- Étiquette réécrite seulement si la réserve change ici (les autres écritures rafraîchissent déjà).
 		local changed = false
+		-- Repas complets seulement d'une Maman PNJ vivante ; nid joueur ou sans mère : ration de survie
+		-- (la Maman joueuse nourrit elle-même via RequestFeedLarva).
+		local npcFeeds = nest.IsNpc == true and nest.MotherAlive ~= false
 		for _, player in ipairs(Players:GetPlayers()) do
 			if player:GetAttribute("FamilyId") ~= nest.FamilyId then
 				continue
@@ -746,36 +799,22 @@ local function nestTick()
 				ProgressionService.AddExperience(player, 6 + carried * 0.3, "Travail")
 				notify(player, string.format("Nourriture déposée au nid (réserve : %d).", nest.StoredFood), "info")
 			end
-			-- Les bébés de la famille mangent dans la réserve et grandissent plus vite.
+			-- Les bébés de la famille mangent dans la réserve : repas complet (Maman PNJ) ou ration.
 			if isBaby(player) then
 				local hunger = (player:GetAttribute("Hunger") :: number?) or 0
 				local thirst = (player:GetAttribute("Thirst") :: number?) or 0
-				if hunger < 75 or thirst < 75 then
-					local now = os.clock()
-					-- Seules les larves (et mues) profitent du bonus et peuvent rapporter de la nourriture.
-					local stage = player:GetAttribute("Stage")
-					local canBoost = stage == "Larve" or stage == "Mue"
-					if nest.StoredFood >= NEST_FEED_COST then
-						nest.StoredFood -= NEST_FEED_COST
+				local full = npcFeeds and (hunger < 75 or thirst < 75)
+				local ration = hunger < GameConstants.NEST_RATION_THRESHOLD or thirst < GameConstants.NEST_RATION_THRESHOLD
+				if full or ration then
+					if feedBaby(nest, player, full) then
 						changed = true
-						player:SetAttribute("Hunger", math.min(100, hunger + 25))
-						player:SetAttribute("Thirst", math.min(100, thirst + 20))
-						-- Toast seulement à l'ouverture de la fenêtre (au plus 1 toutes les 30 s).
-						local prev = player:GetAttribute("NestFedUntil") :: number?
-						if canBoost and (not prev or prev <= now) then
-							local who = if nest.IsNpc
-								then (if nest.MotherAlive == false then "Le nid" else (nest.DisplayName or "Maman"))
-								else "Maman"
-							notify(player, who .. " vous nourrit : croissance x1.5 pendant 30 s", "info")
+					else
+						local now = os.clock()
+						local stage = player:GetAttribute("Stage")
+						if (stage == "Larve" or stage == "Mue") and now - (emptyNestNotifiedAt[player] or -math.huge) > 60 then
+							emptyNestNotifiedAt[player] = now
+							notify(player, "Réserve du nid vide : rapportez de la nourriture", "warning")
 						end
-						player:SetAttribute("NestFedUntil", now + 30)
-						-- Larve souvent nourrie au nid = gelée royale (caste Reine, EvolutionTraits).
-						if canBoost then
-							player:SetAttribute("RoyalJelly", ((player:GetAttribute("RoyalJelly") :: number?) or 0) + 1)
-						end
-					elseif canBoost and now - (emptyNestNotifiedAt[player] or -math.huge) > 60 then
-						emptyNestNotifiedAt[player] = now
-						notify(player, "Réserve du nid vide : rapportez de la nourriture", "warning")
 					end
 				end
 			end
@@ -792,6 +831,66 @@ local function nestTick()
 		if changed then
 			GrowthAndNestService.RefreshNestDisplay(ownerUserId)
 		end
+		-- Réserve répliquée pour le panneau de la Maman (NestPanelView) : SetAttribute ne réplique qu'au changement.
+		if nest.Model then
+			nest.Model:SetAttribute("StoredFood", math.floor(nest.StoredFood))
+		end
+	end
+end
+
+-- Maman joueuse : nourrit un bébé précis (targetUserId) ou tous les bébés affamés (nil) avec la réserve.
+local function onFeedLarva(player: Player, targetUserId: unknown)
+	local now = os.clock()
+	if lastFeedRequest[player] and now - lastFeedRequest[player] < 0.4 then
+		return
+	end
+	lastFeedRequest[player] = now
+	if targetUserId ~= nil and typeof(targetUserId) ~= "number" then
+		return
+	end
+	local target = targetUserId :: number?
+	local nest = GrowthAndNestService.ActiveNests[player.UserId]
+	if player:GetAttribute("IsMother") ~= true or not nest then
+		return
+	end
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local position = getRootPosition(player)
+	if not humanoid or humanoid.Health <= 0 or not position or (position - nest.Position).Magnitude > GameConstants.NEST_RADIUS * 1.5 then
+		notify(player, "Approchez-vous de votre nid pour nourrir vos bébés.", "warning")
+		return
+	end
+	local fed = 0
+	local empty = false
+	for _, child in ipairs(nest.Children) do
+		if target ~= nil and child.UserId ~= target then
+			continue
+		end
+		if not child.Parent or child:GetAttribute("FamilyId") ~= nest.FamilyId or not isBaby(child) then
+			continue
+		end
+		-- Ventre plein : pas de repas (sinon farm de gelée royale en cliquant en boucle).
+		local childPosition = getRootPosition(child)
+		if not childPosition or (childPosition - nest.Position).Magnitude > GameConstants.NEST_RADIUS or not needsMeal(child) then
+			continue
+		end
+		if not feedBaby(nest, child, true) then
+			empty = true
+			break
+		end
+		fed += 1
+	end
+	if fed > 0 then
+		GrowthAndNestService.RefreshNestDisplay(player.UserId)
+		if nest.Model then
+			nest.Model:SetAttribute("StoredFood", math.floor(nest.StoredFood))
+		end
+		ProgressionService.AddExperience(player, 4 * fed, "Travail")
+	end
+	if empty then
+		notify(player, "Réserve du nid vide : allez chercher de la nourriture.", "warning")
+	elseif fed == 0 then
+		notify(player, "Aucun bébé affamé au nid.", "info")
 	end
 end
 
@@ -839,10 +938,14 @@ function FoodService.Start()
 	end
 	CollectionService:GetInstanceAddedSignal("Carcass"):Connect(setupCarcass)
 
+	Remotes.Get("RequestFeedLarva").OnServerEvent:Connect(onFeedLarva)
+
 	Players.PlayerRemoving:Connect(function(player)
 		lastAction[player] = nil
 		nibbleFxStopAt[player] = nil
 		emptyNestNotifiedAt[player] = nil
+		rationNotifiedAt[player] = nil
+		lastFeedRequest[player] = nil
 		local fxPart = nibbleFxParts[player]
 		nibbleFxParts[player] = nil
 		if fxPart then

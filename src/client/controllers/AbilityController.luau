@@ -226,6 +226,14 @@ local function findBiteTarget(root: BasePart, scale: number): (Model?, BasePart?
 			consider(mother, mother.PrimaryPart, (mother:GetAttribute("HitRadius") :: number?) or 2)
 		end
 	end
+	-- Cœurs de nid vulnérables (sans mère), jamais celui de sa famille (comme le serveur).
+	for _, heart in ipairs(CollectionService:GetTagged("NestHeart")) do
+		if heart:IsA("Model") and heart.PrimaryPart and heart:GetAttribute("Vulnerable") == true
+			and (familyId == nil or heart:GetAttribute("FamilyId") ~= familyId)
+		then
+			consider(heart, heart.PrimaryPart, (heart:GetAttribute("HitRadius") :: number?) or 4)
+		end
+	end
 	return bestModel, bestRoot, bestDistance
 end
 

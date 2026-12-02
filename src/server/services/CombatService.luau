@@ -231,6 +231,12 @@ local function findTargets(attacker: Player, attackerRoot: BasePart, range: numb
 			consider(mother, mother.PrimaryPart, (mother:GetAttribute("HitRadius") :: number?) or 2, nil)
 		end
 	end
+	-- Coeur d'un nid sans mère (GrowthAndNestService) : jamais frappé par sa propre famille, même avec includeFamily.
+	for _, heart in ipairs(CollectionService:GetTagged("NestHeart")) do
+		if heart:IsA("Model") and heart.PrimaryPart and heart:GetAttribute("Vulnerable") == true and (attackerFamily == nil or heart:GetAttribute("FamilyId") ~= attackerFamily) then
+			consider(heart, heart.PrimaryPart, (heart:GetAttribute("HitRadius") :: number?) or 4, nil)
+		end
+	end
 
 	table.sort(results, function(a, b)
 		return a.Distance < b.Distance
@@ -362,6 +368,10 @@ local function releaseGrab(state: GrabState, reason: string?)
 end
 
 local function canBeGrabbedBy(grabber: Player, target: Target): boolean
+	-- Un nid ne s'emporte pas (racine ancrée).
+	if CollectionService:HasTag(target.Model, "NestHeart") then
+		return false
+	end
 	if grabsByVictim[target.Model] then
 		return false
 	end
@@ -626,8 +636,8 @@ local function executeStatusBite(player: Player, root: BasePart, definition: Abi
 		knockback(target, target.Root.Position - root.Position, definition.Knockback or 0)
 		if abilityId == "SuccionDeSangXP" then
 			-- Boire le sang d'un géant rapporte gros (GDD : boost d'XP).
-			-- Une Maman PNJ n'est pas un géant : pas de farm de PE sur elle.
-			local bonus = if target.Player or CollectionService:HasTag(target.Model, "NpcMother") then 15 else 60
+			-- Une Maman PNJ (ou un coeur de nid) n'est pas un géant : pas de farm de PE dessus.
+			local bonus = if target.Player or CollectionService:HasTag(target.Model, "NpcMother") or CollectionService:HasTag(target.Model, "NestHeart") then 15 else 60
 			player:SetAttribute("Hunger", math.min(100, ((player:GetAttribute("Hunger") :: number?) or 0) + 15))
 			CombatService.EvolutionPointsHook(player, bonus)
 		end
