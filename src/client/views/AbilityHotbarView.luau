@@ -16,6 +16,10 @@ local UserInputService = game:GetService("UserInputService")
 local AbilityCatalog = require(ReplicatedStorage.shared.AbilityCatalog)
 local InsectForms = require(ReplicatedStorage.shared.InsectForms)
 local InsectBodyPlans = require(ReplicatedStorage.shared.InsectBodyPlans)
+local Genetics = require(ReplicatedStorage.shared.Genetics)
+local Stealth = require(ReplicatedStorage.shared.Stealth)
+local AccountRank = require(ReplicatedStorage.shared.AccountRank)
+local Difficulty = require(ReplicatedStorage.shared.Difficulty)
 local NestPieces = require(ReplicatedStorage.shared.NestPieces)
 local EvolutionTraits = require(ReplicatedStorage.shared.EvolutionTraits)
 local Remotes = require(ReplicatedStorage.shared.Remotes)
@@ -394,6 +398,11 @@ function AbilityHotbarView.Mount(abilityCooldownSignal: BindableEvent?)
 	stats.Size = UDim2.fromScale(1, 1)
 	stats.TextXAlignment = Enum.TextXAlignment.Right
 	stats.TextYAlignment = Enum.TextYAlignment.Center
+	-- Mutation + forme adulte peuvent dépasser la carte : le texte rétrécit au lieu de déborder.
+	stats.TextScaled = true
+	local statsSize = Instance.new("UITextSizeConstraint")
+	statsSize.MaxTextSize = 13
+	statsSize.Parent = stats
 
 	-- ---------- Effacement derrière le menu de spawn ----------
 	local menuToken = 0
@@ -541,11 +550,22 @@ function AbilityHotbarView.Mount(abilityCooldownSignal: BindableEvent?)
 		local mutation = if mutationId then InsectBodyPlans.Mutations[mutationId] else nil
 		local points = numberAttribute("EvolutionPoints")
 		local kills = numberAttribute("Kills")
+		local morph = Genetics.GetMorph(stringAttribute("Morph"))
+		local combo = Genetics.GetCombo(stringAttribute("Combo"))
+		-- Discrétion vue par un prédateur diurne (shortcut: la nuit n'est relue qu'au prochain changement d'attribut).
+		local clock = game:GetService("Lighting").ClockTime
+		local base = player:GetAttribute("Detectability")
+		local stealth = Stealth.Effective(if type(base) == "number" then base else 1, clock < 6 or clock > 19, false, player:GetAttribute("InShelterOrColony") == true)
 		stats.Text = string.format(
-			"🧬 PE : %d   •   ⚔️ Kills : %d\n✨ Mutation : %s",
+			"🏅 Niv. %d %s   •   🧬 %d PE   •   ⚔️ %d   •   👁️ %s   •   %s\n✨ Mutation : %s%s",
+			AccountRank.Level(points),
+			AccountRank.Title(AccountRank.Level(points)),
 			points,
 			kills,
-			if mutation then mutation.Name else "aucune"
+			Stealth.Label(stealth),
+			Difficulty.Get(player:GetAttribute("Difficulty")).Name,
+			if mutation then mutation.Name else "aucune",
+			if combo then "   •   🌟 " .. combo.Name elseif morph then "   •   🦋 " .. morph.Name else ""
 		)
 		if points > lastPoints or kills > lastKills then
 			stats.TextColor3 = Colors.AccentBright
@@ -568,7 +588,7 @@ function AbilityHotbarView.Mount(abilityCooldownSignal: BindableEvent?)
 	for _, attribute in ipairs(watched) do
 		player:GetAttributeChangedSignal(attribute):Connect(refreshInfo)
 	end
-	for _, attribute in ipairs({ "EvolutionPoints", "Kills", "Mutation" }) do
+	for _, attribute in ipairs({ "EvolutionPoints", "Kills", "Mutation", "Morph", "Combo", "Detectability", "InShelterOrColony", "Difficulty" }) do
 		player:GetAttributeChangedSignal(attribute):Connect(refreshStats)
 	end
 	refreshSlots()

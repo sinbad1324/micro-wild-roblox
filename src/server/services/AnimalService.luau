@@ -19,6 +19,7 @@
 --              des provisions dans le sol ; quasi impossible à tuer (régénération).
 
 local CollectionService = game:GetService("CollectionService")
+local Lighting = game:GetService("Lighting")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -27,6 +28,8 @@ local ServerScriptService = game:GetService("ServerScriptService")
 local AnimalData = require(ReplicatedStorage.shared.AnimalData)
 local Remotes = require(ReplicatedStorage.shared.Remotes)
 local WorldLayout = require(ReplicatedStorage.shared.WorldLayout)
+local SeasonZones = require(ReplicatedStorage.shared.SeasonZones)
+local Stealth = require(ReplicatedStorage.shared.Stealth)
 local GameConstants = require(ServerScriptService.constant.GameConstants)
 local AnimalModels = require(ReplicatedStorage.shared.AnimalModels)
 local DamageService = require(ServerScriptService.services.DamageService)
@@ -141,21 +144,26 @@ end
 -- chaque frame ne refont ni GetPlayers() (allocation) ni FindFirstChild par joueur.
 local cachedPlayers: { Player } = {}
 local cachedRoots: { BasePart } = {}
+local cachedStealth: { number } = {} -- détectabilité (shared/Stealth, avec la nuit ; l'abri est géré par isExposed)
 local cachedCount = 0
 
 local function refreshPlayerCache()
 	local count = 0
+	local night = Lighting.ClockTime < 6 or Lighting.ClockTime > 19
 	for _, player in ipairs(Players:GetPlayers()) do
 		local root = getPlayerRoot(player)
 		if root then
 			count += 1
 			cachedPlayers[count] = player
 			cachedRoots[count] = root
+			local base = player:GetAttribute("Detectability")
+			cachedStealth[count] = Stealth.Effective(if type(base) == "number" then base else 1, night, false, false)
 		end
 	end
 	for i = count + 1, cachedCount do
 		cachedPlayers[i] = nil :: any
 		cachedRoots[i] = nil :: any
+		cachedStealth[i] = nil :: any
 	end
 	cachedCount = count
 end
@@ -182,7 +190,8 @@ local function findPrey(origin: Vector3, range: number, filter: ((Player, BasePa
 		local root = cachedRoots[i]
 		local player = cachedPlayers[i]
 		if root.Parent ~= nil then
-			local distance = (root.Position - origin).Magnitude
+			-- Distance perçue : un insecte discret doit être plus près pour être repéré.
+			local distance = (root.Position - origin).Magnitude / cachedStealth[i]
 			if distance <= range then
 				local score = if crowdPenalty then distance + crowdPenalty * crowdCount(root.Position, 30, root) else distance
 				if score <= bestScore and isExposed(player, ignoreShelter) and (not filter or filter(player, root)) then
@@ -1125,7 +1134,9 @@ local function goldfishUpdate(fish: Animal, dt: number)
 	fish.Cooldown -= dt
 	fish.Timer -= dt
 	local cruiseY = waterLevel - GOLDFISH_CRUISE_DEPTH
-	local frozen = workspace:GetAttribute("PondFrozenNow") == true
+	-- Poisson engourdi par le froid de la zone Hiver : il nage lentement, mais la Mare garde un
+	-- centre ouvert (seul un anneau de glace), donc il saute toujours.
+	local frozen = SeasonZones.At(fish.Root.Position) == "Hiver"
 	local mouth = (fish.Root.CFrame * CFrame.new(0, 0, -8.5)).Position
 
 	if fish.Mode == "Idle" or fish.Mode == "Swim" then
@@ -1160,7 +1171,7 @@ local function goldfishUpdate(fish: Animal, dt: number)
 			end
 		end
 		fish.Data.JumpTimer = (fish.Data.JumpTimer or rng:NextNumber(30, 60)) - dt
-		if fish.Data.JumpTimer <= 0 and not frozen then
+		if fish.Data.JumpTimer <= 0 then
 			fish.Data.JumpTimer = rng:NextNumber(35, 70)
 			fish.Mode = "Jump"
 			fish.Timer = 1.5
@@ -1553,7 +1564,7 @@ local function squirrelUpdate(squirrel: Animal, dt: number)
 			elseif roll < 0.45 then
 				-- Casse une noix : pluie de miettes nutritives sous la branche (GDD §6.5).
 				local below = groundBelow(squirrel.Root.Position - Vector3.new(0, SQUIRREL_LEG_OFFSET + 2, 0), { getFolder(), squirrel.Model })
-				local season = workspace:GetAttribute("CurrentSeason")
+				local season = SeasonZones.At(squirrel.Root.Position)
 				for i = 1, 4 do
 					local scatter = Vector3.new(rng:NextNumber(-6, 6), 0.8, rng:NextNumber(-6, 6))
 					if season == "Automne" and i == 1 then

@@ -89,10 +89,7 @@ local function canPlayerClimb(): boolean
 	if stage ~= "Larve" and stage ~= "Mue" and stage ~= "Adulte" then
 		return false
 	end
-	-- Homme-insecte : le grand corps bipède dépasserait de la paroi, pas d'escalade.
-	if player:GetAttribute("Transformed") == true then
-		return false
-	end
+	-- L'homme-insecte grimpe aussi (pieds sur la paroi) : reach/bodyExtent suivent son grand root.
 	local species = InsectData[(player:GetAttribute("Species") :: string?) or ""]
 	return species ~= nil and species.CanClimbWalls
 end

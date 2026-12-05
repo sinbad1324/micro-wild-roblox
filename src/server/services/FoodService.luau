@@ -67,6 +67,7 @@ local FOOD_DISPLAY_NAMES: { [string]: string } = {
 	Graine = "Graine",
 	Miette = "Miettes",
 	Champignon = "Champignon",
+	ChampignonLumineux = "✨ Champignon luminescent",
 	CarcasseFraiche = "Carcasse fraîche",
 	CarcassePutride = "Carcasse putride",
 	OeufsPoisson = "Oeufs de poisson",
@@ -483,6 +484,9 @@ local function onEatNode(player: Player, node: BasePart)
 	feed(player, info.NutritionValue)
 	playNibbleFx(player, node.Position, node.Color)
 	consumeUse(node)
+	if foodType == "ChampignonLumineux" then
+		ProgressionService.RecordRareFood(player)
+	end
 end
 
 local function onCarryNode(player: Player, node: BasePart)
@@ -529,6 +533,20 @@ end
 -- Eau
 -- ============================================================
 
+-- Bord d'une eau gelée (Hiver) : la PondZone qui contient la source (XZ, marge 6) porte Frozen.
+local function isFrozenWaterEdge(position: Vector3): boolean
+	for _, zone in ipairs(CollectionService:GetTagged("PondZone")) do
+		if zone:IsA("BasePart") and zone:GetAttribute("Frozen") == true then
+			local relative = zone.CFrame:PointToObjectSpace(position)
+			local half = zone.Size * 0.5
+			if math.abs(relative.X) <= half.X + 6 and math.abs(relative.Z) <= half.Z + 6 then
+				return true
+			end
+		end
+	end
+	return false
+end
+
 local function onDrink(player: Player, source: BasePart)
 	if not throttle(player) or source:GetAttribute("Depleted") == true then
 		return
@@ -537,8 +555,8 @@ local function onDrink(player: Player, source: BasePart)
 	if not root or not isInRange(root, source) then
 		return
 	end
-	if workspace:GetAttribute("PondFrozenNow") == true and source:GetAttribute("IsPondEdge") == true then
-		notify(player, "La mare est gelée ! Cherchez de la neige fondue ou une autre source.", "warning")
+	if source:GetAttribute("IsPondEdge") == true and isFrozenWaterEdge(source.Position) then
+		notify(player, "Cette eau est gelée ! Cherchez le centre de la Mare ou une autre source.", "warning")
 		return
 	end
 	hydrate(player, DRINK_VALUE)

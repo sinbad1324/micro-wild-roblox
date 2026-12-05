@@ -29,6 +29,8 @@ local InsectData = require(ReplicatedStorage.shared.InsectData)
 local FoodData = require(ReplicatedStorage.shared.FoodData)
 local Remotes = require(ReplicatedStorage.shared.Remotes)
 local WorldLayout = require(ReplicatedStorage.shared.WorldLayout)
+local SeasonConfig = require(ReplicatedStorage.shared.SeasonConfig)
+local SeasonZones = require(ReplicatedStorage.shared.SeasonZones)
 local GameConstants = require(ServerScriptService.constant.GameConstants)
 local ServerTypes = require(ServerScriptService.types.ServerTypes)
 local GrowthAndNestService = require(ServerScriptService.services.GrowthAndNestService)
@@ -107,14 +109,16 @@ type Mother = {
 
 type Site = { Species: string, Center: Vector3, MinRadius: number, MaxRadius: number, Angle: number, Aquatic: boolean }
 
--- Biomes adaptés à chaque espèce (WorldLayout) : fourmis/termites à la Souche, abeilles/frelons
--- autour du Chêne (hors canopée), araignée/mante dans la Prairie, scorpion/scarabée aux Rochers,
--- aquatiques au fond de la Mare (berge nord : la nurserie IA occupe la berge sud).
+-- Biomes adaptés à chaque espèce (WorldLayout), au moins un nid par zone de saison (SeasonZones) :
+-- fourmis/termites à la Souche (Automne), abeille dans la clairière de l'arbre colossal du Printemps,
+-- frelon dans celle de l'arbre colossal de l'Hiver, araignée/mante dans la Prairie (Printemps),
+-- scorpion/scarabée aux Rochers (Été), aquatiques au fond de la Mare (Hiver ; berge nord : la
+-- nurserie IA occupe la berge sud).
 local SITES: { Site } = {
 	{ Species = "FourmiRousse", Center = WorldLayout.STUMP_CENTER, MinRadius = 60, MaxRadius = 125, Angle = 0.6, Aquatic = false },
 	{ Species = "TermiteSoldat", Center = WorldLayout.STUMP_CENTER, MinRadius = 60, MaxRadius = 125, Angle = 3.6, Aquatic = false },
-	{ Species = "AbeilleMellifere", Center = WorldLayout.OAK_CENTER, MinRadius = 108, MaxRadius = 128, Angle = 0.4, Aquatic = false },
-	{ Species = "FrelonAsiatique", Center = WorldLayout.OAK_CENTER, MinRadius = 108, MaxRadius = 128, Angle = 2.6, Aquatic = false },
+	{ Species = "AbeilleMellifere", Center = WorldLayout.COLOSSAL_TREES.Printemps + WorldLayout.COLOSSAL_NEST_OFFSET, MinRadius = 0, MaxRadius = 24, Angle = 0.4, Aquatic = false },
+	{ Species = "FrelonAsiatique", Center = WorldLayout.COLOSSAL_TREES.Hiver + WorldLayout.COLOSSAL_NEST_OFFSET, MinRadius = 0, MaxRadius = 24, Angle = 2.6, Aquatic = false },
 	{ Species = "VeuveNoire", Center = WorldLayout.PRAIRIE_CENTER, MinRadius = 50, MaxRadius = 150, Angle = 1.0, Aquatic = false },
 	{ Species = "ManteReligieuse", Center = WorldLayout.PRAIRIE_CENTER, MinRadius = 50, MaxRadius = 150, Angle = 4.2, Aquatic = false },
 	{ Species = "ScorpionEmpereur", Center = WorldLayout.ROCKS_CENTER, MinRadius = 50, MaxRadius = 140, Angle = 2.0, Aquatic = false },
@@ -1186,6 +1190,17 @@ function NpcMotherService.Start()
 		end)
 		if not ok then
 			warn("[NpcMotherService] " .. site.Species .. " : " .. tostring(err))
+		end
+	end
+	-- Au moins un nid par zone de saison (taken[1] est le spawn, pas un nid).
+	local nestsPerZone: { [string]: number } = {}
+	for i = 2, #taken do
+		local zone = SeasonZones.At(taken[i])
+		nestsPerZone[zone] = (nestsPerZone[zone] or 0) + 1
+	end
+	for _, season in ipairs(SeasonConfig.Order) do
+		if not nestsPerZone[season] then
+			warn("[NpcMotherService] aucun nid dans la zone " .. season)
 		end
 	end
 

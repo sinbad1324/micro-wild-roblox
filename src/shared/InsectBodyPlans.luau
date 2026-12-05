@@ -67,9 +67,22 @@ export type BodyPlan = {
 	LarvaColor: Color3,
 }
 
+local Genetics = require(script.Parent.Genetics)
+
+-- Mutation génétique : visuel + effets réels (avantage ET inconvénient), tirée à l'âge adulte
+-- (Genetics.RollMutation). `Check` = condition de vie à remplir pour pouvoir l'obtenir.
 export type MutationInfo = {
 	Name: string,
 	Chance: number,
+	Rarity: Genetics.Rarity,
+	Description: string,
+	Hint: string, -- indice du Codex tant que la mutation est inconnue
+	Bonus: Genetics.Bonus?,
+	Check: ((Genetics.LifeContext) -> boolean)?,
+	Scale: number?, -- taille du corps (Géant)
+	ColdResist: number?, -- °C de tolérance au froid en plus (SurvivalService)
+	Stealth: number?, -- détectabilité par les prédateurs (shared/Stealth) : < 1 discret, > 1 voyant
+	HeatResist: number?, -- °C de tolérance à la chaleur en plus
 	Primary: Color3?,
 	Secondary: Color3?,
 	Material: Enum.Material?,
@@ -337,11 +350,64 @@ local Plans: { [string]: BodyPlan } = {
 }
 
 local Mutations: { [string]: MutationInfo } = {
-	Albinos = { Name = "Albinos", Chance = 0.03, Primary = rgb(245, 245, 240), Secondary = rgb(235, 200, 200) },
-	Melanique = { Name = "Mélanique", Chance = 0.03, Primary = rgb(20, 20, 22), Secondary = rgb(35, 35, 40) },
-	Doree = { Name = "Dorée", Chance = 0.012, Primary = rgb(230, 185, 50), Secondary = rgb(200, 150, 30), Material = Enum.Material.Foil },
-	Neon = { Name = "Néon", Chance = 0.006, Primary = rgb(40, 240, 220), Secondary = rgb(250, 60, 220), Material = Enum.Material.Neon },
-	Arcenciel = { Name = "Arc-en-ciel", Chance = 0.002, Rainbow = true },
+	-- Pure chance (génétique) :
+	Albinos = { Name = "Albinos", Chance = 0.03, Rarity = "Rare", Primary = rgb(245, 245, 240), Secondary = rgb(235, 200, 200),
+		Description = "Sans pigment : apprend vite mais fragile et voyant. +10 % XP, -5 % vie, repéré de plus loin.", Hint = "Un caprice du hasard... blanc comme neige.",
+		Bonus = { Xp = 0.10, Health = -0.05 }, Stealth = 1.25 },
+	Melanique = { Name = "Mélanique", Chance = 0.03, Rarity = "Rare", Primary = rgb(20, 20, 22), Secondary = rgb(35, 35, 40),
+		Description = "Carapace sombre et dense, se fond dans l'ombre. -5 % dégâts reçus, plus discret, -3 % vitesse.", Hint = "Un caprice du hasard... noir comme la nuit.",
+		Bonus = { Armor = 0.05, Speed = -0.03 }, Stealth = 0.85 },
+	Doree = { Name = "Dorée", Chance = 0.012, Rarity = "Epique", Primary = rgb(230, 185, 50), Secondary = rgb(200, 150, 30), Material = Enum.Material.Foil,
+		Description = "Reflets d'or. +20 % XP, -3 % vitesse, repéré de plus loin.", Hint = "Une chance sur cent, peut-être moins.",
+		Bonus = { Xp = 0.20, Speed = -0.03 }, Stealth = 1.2 },
+	Neon = { Name = "Néon", Chance = 0.006, Rarity = "Legendaire", Primary = rgb(40, 240, 220), Secondary = rgb(250, 60, 220), Material = Enum.Material.Neon,
+		Description = "Brille de mille feux. +8 % dégâts, +10 % XP, +5 % dégâts reçus, très voyant.", Hint = "Si rare que peu l'ont vue.",
+		Bonus = { Damage = 0.08, Xp = 0.10, Armor = -0.05 }, Stealth = 1.3 },
+	Arcenciel = { Name = "Arc-en-ciel", Chance = 0.002, Rarity = "Mythique", Rainbow = true,
+		Description = "Toutes les couleurs à la fois. +6 % dégâts, vie et vitesse, +15 % XP, très voyant.", Hint = "Une légende. Une chance sur cinq cents.",
+		Bonus = { Damage = 0.06, Health = 0.06, Speed = 0.06, Xp = 0.15 }, Stealth = 1.25 },
+	-- Méritées : n'apparaissent que si la vie menée remplit la condition (`Check`).
+	Rapide = { Name = "Rapide", Chance = 0.30, Rarity = "PeuCommun", Secondary = rgb(250, 230, 120),
+		Description = "Muscles nerveux. +12 % vitesse, -8 % vie.", Hint = "Devenir adulte très vite.",
+		Bonus = { Speed = 0.12, Health = -0.08 },
+		Check = function(c) return c.Minutes <= 11 end },
+	Cuirasse = { Name = "Cuirassé", Chance = 0.25, Rarity = "Rare", Secondary = rgb(70, 74, 80), Material = Enum.Material.Slate,
+		Description = "Plaques épaisses. -12 % dégâts reçus, -6 % vitesse.", Hint = "Survivre à de nombreux combats de larve.",
+		Bonus = { Armor = 0.12, Speed = -0.06 },
+		Check = function(c) return c.Chasse >= 5 end },
+	Givre = { Name = "Adapté au froid", Chance = 0.30, Rarity = "Rare", Primary = rgb(200, 230, 250), Secondary = rgb(120, 180, 230), ColdResist = 6,
+		Description = "Supporte 6 °C de froid en plus. -3 % vitesse.", Hint = "Se métamorphoser là où tombe la neige.",
+		Bonus = { Speed = -0.03 },
+		Check = function(c) return c.Zone == "Hiver" end },
+	Thermophile = { Name = "Adapté à la chaleur", Chance = 0.30, Rarity = "Rare", Primary = rgb(200, 90, 40), Secondary = rgb(240, 170, 60), HeatResist = 6,
+		Description = "Supporte 6 °C de chaleur en plus. -4 % vie.", Hint = "Se métamorphoser sur les pierres brûlantes.",
+		Bonus = { Health = -0.04 },
+		Check = function(c) return c.Zone == "Ete" end },
+	Geant = { Name = "Géant", Chance = 0.20, Rarity = "Epique", Scale = 1.2,
+		Description = "20 % plus grand. +20 % vie, +5 % dégâts, -8 % vitesse.", Hint = "Une larve qui mange sans jamais s'arrêter.",
+		Bonus = { Health = 0.20, Damage = 0.05, Speed = -0.08 },
+		Check = function(c) return c.Manger >= 35 end },
+	Bioluminescent = { Name = "Bioluminescent", Chance = 0.25, Rarity = "Epique", Secondary = rgb(170, 255, 120), Material = Enum.Material.Neon,
+		Description = "Corps lumineux. +15 % XP, +4 % dégâts reçus, repéré de plus loin.", Hint = "Naître adulte quand la lune est haute.",
+		Bonus = { Xp = 0.15, Armor = -0.04 }, Stealth = 1.2,
+		Check = function(c) return c.Night end },
+	Venimeux = { Name = "Venimeux", Chance = 0.20, Rarity = "Epique", Secondary = rgb(140, 40, 200),
+		Description = "Venin puissant. +15 % dégâts, -8 % vie.", Hint = "Un carnivore qui a beaucoup chassé.",
+		Bonus = { Damage = 0.15, Health = -0.08 },
+		Check = function(c) return c.Diet == "Carnivore" and c.Chasse >= 8 end },
+	Spectre = { Name = "Spectre", Chance = 0.35, Rarity = "Secret", Primary = rgb(225, 240, 245), Secondary = rgb(160, 200, 220), Material = Enum.Material.Glass,
+		Description = "Presque invisible. +10 % dégâts, +10 % vitesse, très discret, -5 % vie.", Hint = "???",
+		Bonus = { Damage = 0.10, Speed = 0.10, Health = -0.05 }, Stealth = 0.6,
+		Check = function(c) return c.Night and c.Zone == "Hiver" and c.Chasse >= 3 end },
+	-- Liées aux événements du monde (WorldEventService) :
+	Mycelien = { Name = "Mycélien", Chance = 0.5, Rarity = "Legendaire", Secondary = rgb(120, 255, 200), Material = Enum.Material.Neon,
+		Description = "Des spores luminescentes dans le sang. +12 % vie, +12 % XP, -4 % vitesse.", Hint = "Se nourrir de ce qui pousse après l'orage.",
+		Bonus = { Health = 0.12, Xp = 0.12, Speed = -0.04 },
+		Check = function(c) return c.RareFood >= 2 end },
+	Eclipse = { Name = "Éclipse", Chance = 0.6, Rarity = "Secret", Primary = rgb(18, 12, 32), Secondary = rgb(130, 70, 220), Material = Enum.Material.Neon,
+		Description = "Né dans l'ombre de la lune. +12 % dégâts, +8 % vitesse, discret, -6 % vie.", Hint = "???",
+		Bonus = { Damage = 0.12, Speed = 0.08, Health = -0.06 }, Stealth = 0.8,
+		Check = function(c) return c.Eclipse end },
 }
 
 local InsectBodyPlans = {
@@ -349,7 +415,10 @@ local InsectBodyPlans = {
 	Default = DEFAULTS,
 	Mutations = Mutations,
 	-- Ordre déterministe pour le tirage (les plus rares en dernier).
-	MutationOrder = { "Albinos", "Melanique", "Doree", "Neon", "Arcenciel" },
+	MutationOrder = {
+		"Albinos", "Melanique", "Doree", "Neon", "Arcenciel",
+		"Rapide", "Cuirasse", "Givre", "Thermophile", "Geant", "Bioluminescent", "Venimeux", "Spectre", "Mycelien", "Eclipse",
+	},
 }
 
 function InsectBodyPlans.Get(speciesId: string): BodyPlan

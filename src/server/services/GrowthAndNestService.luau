@@ -19,6 +19,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local ServerScriptService = game:GetService("ServerScriptService")
 
 local SeasonConfig = require(ReplicatedStorage.shared.SeasonConfig)
+local SeasonZones = require(ReplicatedStorage.shared.SeasonZones)
 local InsectData = require(ReplicatedStorage.shared.InsectData)
 local EvolutionTraits = require(ReplicatedStorage.shared.EvolutionTraits)
 local InsectBodyPlans = require(ReplicatedStorage.shared.InsectBodyPlans)
@@ -773,12 +774,16 @@ end
 -- Biome d'une position (un biome par quadrant, le Chêne au centre : voir WorldLayout).
 local function biomeNameAt(position: Vector3): string
 	local fromOak = position - WorldLayout.OAK_CENTER
+	local biome: string
 	if Vector2.new(fromOak.X, fromOak.Z).Magnitude <= WorldLayout.OAK_RADIUS then
-		return "Grand Chêne"
+		biome = "Grand Chêne"
 	elseif position.Z < 0 then
-		return if position.X >= 0 then "La Mare" else "La Souche"
+		biome = if position.X >= 0 then "La Mare" else "La Souche"
+	else
+		biome = if position.X >= 0 then "Rochers arides" else "Prairie fleurie"
 	end
-	return if position.X >= 0 then "Rochers arides" else "Prairie fleurie"
+	-- Saison permanente de la zone : le menu de spawn montre où l'on naîtra (froid, nourriture...).
+	return biome .. " · " .. SeasonZones.Info(position).DisplayName
 end
 
 function GrowthAndNestService.GetNestSummaries(): { ServerTypes.NestSummary }
@@ -1063,11 +1068,12 @@ function GrowthAndNestService.Start()
 		while true do
 			task.wait(GROWTH_TICK_SECONDS)
 
-			local currentSeasonName = (workspace:GetAttribute("CurrentSeason") :: string?) or "Printemps"
-			local seasonInfo = SeasonConfig.Seasons[currentSeasonName] or SeasonConfig.Seasons.Printemps
 			local now = os.clock()
 
 			for _, player in ipairs(Players:GetPlayers()) do
+				-- Saison de la zone du joueur (oeufs et cocons : celle de leur nid). Printemps sans corps.
+				local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart") :: BasePart?
+				local seasonInfo = if root then SeasonZones.Info(root.Position) else SeasonConfig.Seasons.Printemps
 				-- Un joueur en erreur (corps 3D, attribut inattendu) ne fige pas la croissance des autres.
 				local ok, err = pcall(growPlayer, player, seasonInfo, now)
 				if not ok then

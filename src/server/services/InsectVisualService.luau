@@ -27,6 +27,11 @@
 -- LegTarsus (+ bague, corbeille à pollen) portent LegSeg = "Lower" (tournent autour du genou, calculé
 -- par l'animateur). Le fémur porte IKKnee / IKToe (Vector3, genou et pointe du pied depuis la hanche,
 -- repère du root, échelle AnimScale). Toute nouvelle pièce de patte DOIT porter LegSeg.
+-- Homme-insecte : le pied (LegTarsus) porte LegSeg = "Foot" et le fémur IKAnkle (cheville depuis la
+-- hanche, même repère / échelle) : l'IK vise la cheville, le pied pivote autour d'elle.
+-- Homme-insecte : les avant-bras "Claw" portent Elbow (Vector3, coude depuis l'épaule, même repère /
+-- échelle) : l'animateur les plie au coude après la rotation de l'épaule (RestC0 reste l'épaule).
+-- La part "Pelvis" suit le bassin, le reste du corps hybride suit le buste (contre-rotation).
 -- Pièces "Jaw" : mandibule + palpe ; pièces de tête non étiquetées (Head, Muzzle, Clypeus, Eye,
 -- EyeShine, Ocellus...) : suivent la tête par leur NOM (HEAD_NAMES de InsectAnimationController).
 -- Les parts non animables gardent C0 = offset complet et n'ont pas d'attribut Anim.
@@ -63,6 +68,7 @@ type Ctx = {
 	animSide: number,
 	animIndex: number,
 	animPivot: Vector3,
+	animElbow: Vector3?, -- avant-bras "Claw" : coude depuis l'épaule (attribut Elbow), nil = membre rigide
 	-- Vrai = formes arrondies conservées (oeuf, cocon, bulle d'air) ; sinon tout est en blocs.
 	rounded: boolean,
 }
@@ -143,6 +149,7 @@ local function setAnim(ctx: Ctx, kind: string?, side: number?, index: number?, p
 	ctx.animSide = side or 0
 	ctx.animIndex = index or 0
 	ctx.animPivot = pivot or Vector3.zero
+	ctx.animElbow = nil
 end
 
 local function addPart(ctx: Ctx, name: string, size: Vector3, localCf: CFrame, role: Role, shape: Shape, transparency: number?, raw: Color3?): Part
@@ -193,6 +200,9 @@ local function addPart(ctx: Ctx, name: string, size: Vector3, localCf: CFrame, r
 		part:SetAttribute("Side", ctx.animSide)
 		part:SetAttribute("Index", ctx.animIndex)
 		part:SetAttribute("RestC0", pivot)
+		if ctx.animElbow then
+			part:SetAttribute("Elbow", ctx.animElbow)
+		end
 	else
 		weld.C0 = localCf
 		weld.C1 = CFrame.identity
@@ -1304,6 +1314,8 @@ local function buildHybrid(ctx: Ctx)
 		setAnim(ctx, "Claw", side, 1, shoulder)
 		ellipsoid(ctx, "ShoulderPad", shoulder, Vector3.one * 0.24, "Secondary")
 		limb(ctx, "ArmUpper", shoulder, elbow, 0.17, "Primary")
+		-- Avant-bras : plié au coude par l'animateur (offset relatif : survit au recentrage du root).
+		ctx.animElbow = elbow - shoulder
 		if frontLimbs == "Raptorial" then
 			-- Mante : avant-bras en faux replié vers l'avant, garni d'épines.
 			local blade = at(ctx, side * 0.46, 1.62, -0.62)
@@ -1328,7 +1340,7 @@ local function buildHybrid(ctx: Ctx)
 	end
 	setAnim(ctx, nil)
 
-	-- Jambes à IK (contrat de buildLegPair) : cuisse "Upper" + IKKnee/IKToe, tibia et pied "Lower".
+	-- Jambes à IK (contrat de buildLegPair) : cuisse "Upper" + IKKnee/IKToe/IKAnkle, tibia "Lower", pied "Foot".
 	-- Genou légèrement vers l'avant (-Z) : le pôle de l'IK plie la jambe dans le bon sens.
 	for _, side in ipairs(SIDES) do
 		local hip = at(ctx, side * 0.2, hipY, 0)
@@ -1342,9 +1354,12 @@ local function buildHybrid(ctx: Ctx)
 		if thigh and shin and foot then
 			thigh:SetAttribute("IKKnee", knee - hip)
 			thigh:SetAttribute("IKToe", toe - hip)
+			-- L'IK vise la cheville (genou de repos devant la corde hanche -> cheville : pli vers l'avant) ;
+			-- le pied tourne autour d'elle (déroulé, pente).
+			thigh:SetAttribute("IKAnkle", ankle - hip)
 			thigh:SetAttribute("LegSeg", "Upper")
 			shin:SetAttribute("LegSeg", "Lower")
-			foot:SetAttribute("LegSeg", "Lower")
+			foot:SetAttribute("LegSeg", "Foot")
 		end
 	end
 	setAnim(ctx, nil)
@@ -1737,6 +1752,25 @@ local NON_BODY_ANIM: { [string]: boolean } = {
 }
 local MIN_ROOT_SIZE = 0.25
 
+-- Vrai sol sous le root (repère du root, vers son bas : sol, ou paroi pendant l'escalade).
+local groundParams = RaycastParams.new()
+groundParams.FilterType = Enum.RaycastFilterType.Exclude
+groundParams.IgnoreWater = true
+groundParams.RespectCanCollide = true
+
+-- Croissance : ScaleTo agrandit le personnage autour du CENTRE du root, donc le sol supposé
+-- (HipHeight + Size.Y/2 mis à l'échelle) passe sous le vrai sol de (k-1)·hauteur : le root posé
+-- là naissait enfoncé dans le terrain (un petit root le traversait et tombait dans le vide).
+-- Renvoie de combien relever le corps pour qu'il repose sur le vrai sol (0 en saut, chute, nage).
+local function realGroundLift(character: Model, root: BasePart, groundY: number): number
+	groundParams.FilterDescendantsInstances = { character }
+	local hit = workspace:Raycast(root.Position, root.CFrame.UpVector * (groundY - 0.5), groundParams)
+	if not hit then
+		return 0
+	end
+	return math.max(root.CFrame:PointToObjectSpace(hit.Position).Y - groundY, 0)
+end
+
 -- Adapte le HumanoidRootPart (collision, cible des attaques, caméra) au corps de l'insecte : sans
 -- ça il garde la taille et la hauteur de hanche d'un avatar humain et flotte au-dessus de l'insecte.
 -- Le root prend la boîte du corps (sans pattes/ailes/antennes), HipHeight = hauteur des pattes, et
@@ -1772,6 +1806,7 @@ local function fitRootToBody(character: Model, root: BasePart, container: Model,
 	local bodyBottom = math.max(minV.Y, groundY)
 	local hipHeight = math.max(bodyBottom - groundY, 0.05)
 	center = Vector3.new(center.X, bodyBottom + size.Y / 2, center.Z)
+	local lift = realGroundLift(character, root, groundY) -- AVANT de déplacer le root
 
 	-- Décale toutes les soudures : le root va être recentré sur le corps (offset dans son repère).
 	local shift = CFrame.new(-center)
@@ -1790,8 +1825,9 @@ local function fitRootToBody(character: Model, root: BasePart, container: Model,
 	humanoid.AutomaticScalingEnabled = false
 	root.Size = size
 	humanoid.HipHeight = hipHeight
-	-- Le Humanoid maintient root.Y = sol + HipHeight + Size.Y/2 : on le place directement là.
-	root.CFrame = root.CFrame * CFrame.new(center)
+	-- Le Humanoid maintient root.Y = sol + HipHeight + Size.Y/2 : on le place directement là
+	-- (relevé jusqu'au vrai sol s'il est plus haut que le sol supposé : le corps monte avec lui).
+	root.CFrame = root.CFrame * CFrame.new(center + Vector3.new(0, lift, 0))
 end
 
 -- Pièce d'avatar Roblox à SUPPRIMER (enfant direct du personnage) : membres R15/R6, vêtements,

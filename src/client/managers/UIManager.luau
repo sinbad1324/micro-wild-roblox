@@ -16,6 +16,7 @@ local AdminPanelView = require(playerScripts.views.AdminPanelView)
 local QuestTrackerView = require(playerScripts.views.QuestTrackerView)
 local ProgressFxView = require(playerScripts.views.ProgressFxView)
 local NestPanelView = require(playerScripts.views.NestPanelView)
+local CodexView = require(playerScripts.views.CodexView)
 
 local UIManager = {}
 
@@ -44,6 +45,7 @@ function UIManager.Init()
 	safeMount("QuestTrackerView", QuestTrackerView.Mount)
 	safeMount("ProgressFxView", ProgressFxView.Mount)
 	safeMount("NestPanelView", NestPanelView.Mount)
+	safeMount("CodexView", CodexView.Mount)
 end
 
 return UIManager

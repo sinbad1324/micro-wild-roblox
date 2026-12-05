@@ -3,7 +3,8 @@
 -- Effets de monde rendus localement (le serveur ne garde que le gameplay) :
 --   * cycle jour/nuit fluide : Lighting.ClockTime recalculé à chaque image depuis l'heure serveur
 --     (attributs workspace DayCycleSeconds / DayStartOffset posés par SurvivalService)
---   * pluie / neige qui suit la caméra (attribut workspace "Precipitation" = Rain/Snow/None),
+--   * zones de saison (SeasonZones) : étalonnage + atmosphère mélangés selon la position de la caméra,
+--     pluie locale (RainIntensity x RainFactor) / neige d'hiver / particules d'ambiance de la zone,
 --     avec montée/descente progressive du débit et coupure sous terre
 --   * chutes (fruits d'automne, bombes d'eau) : tag "FxFalling" + attributs FxFallHeight /
 --     FxFallDuration / FxFallStart ; la part est déjà à sa position finale côté serveur, on la fait
@@ -12,8 +13,12 @@
 local CollectionService = game:GetService("CollectionService")
 local Lighting = game:GetService("Lighting")
 local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
+
+local SeasonConfig = require(ReplicatedStorage.shared.SeasonConfig)
+local SeasonZones = require(ReplicatedStorage.shared.SeasonZones)
 
 local WorldFxController = {}
 
@@ -72,11 +77,9 @@ local NIGHT_AMBIENT = Color3.fromRGB(5, 7, 14)
 local DAY_OUTDOOR_AMBIENT = Color3.fromRGB(115, 122, 110)
 local RAIN_OUTDOOR_AMBIENT = Color3.fromRGB(74, 88, 106)
 local NIGHT_OUTDOOR_AMBIENT = Color3.fromRGB(9, 13, 25)
-local DAY_ATMO_FALLBACK = Color3.fromRGB(200, 220, 240)
 local RAIN_ATMO_COLOR = Color3.fromRGB(130, 152, 178)
 local NIGHT_ATMO_COLOR = Color3.fromRGB(7, 10, 20)
 local NIGHT_ATMO_DECAY = Color3.fromRGB(4, 6, 14)
-local DAY_TINT = Color3.new(1, 1, 1)
 local RAIN_TINT = Color3.fromRGB(222, 234, 248)
 local NIGHT_TINT = Color3.fromRGB(135, 155, 210)
 
@@ -94,6 +97,54 @@ local function getNightGrading(): ColorCorrectionEffect
 	cc.Parent = Lighting
 	nightGrading = cc
 	return cc
+end
+
+-- Apparence de la zone sous la caméra (SeasonConfig.Look mélangés par SeasonZones.Weights), ~4 Hz.
+local ZONE_LOOK_SECONDS = 0.25
+local zoneLookTimer = 0
+local zoneInfo: SeasonConfig.SeasonInfo = SeasonConfig.Seasons.Printemps
+local zoneTint = zoneInfo.Look.Tint
+local zoneSaturation = zoneInfo.Look.Saturation
+local zoneContrast = zoneInfo.Look.Contrast
+local zoneAtmoColor = zoneInfo.Look.AtmosphereColor
+local zoneAtmoDecay = zoneInfo.Look.AtmosphereDecay
+local zoneDensity = zoneInfo.Look.Density
+local zoneHaze = zoneInfo.Look.Haze
+local zoneGlare = zoneInfo.Look.Glare
+local zoneAtmosphere: Atmosphere? = nil
+
+local function blendZoneLook(position: Vector3)
+	local total = 0
+	for season, weight in pairs(SeasonZones.Weights(position)) do
+		if weight > 0 then
+			total += weight
+			local t = weight / total -- moyenne pondérée incrémentale (la 1re zone vaut t = 1)
+			local look = SeasonConfig.Seasons[season].Look
+			zoneTint = zoneTint:Lerp(look.Tint, t)
+			zoneAtmoColor = zoneAtmoColor:Lerp(look.AtmosphereColor, t)
+			zoneAtmoDecay = zoneAtmoDecay:Lerp(look.AtmosphereDecay, t)
+			zoneSaturation += (look.Saturation - zoneSaturation) * t
+			zoneContrast += (look.Contrast - zoneContrast) * t
+			zoneDensity += (look.Density - zoneDensity) * t
+			zoneHaze += (look.Haze - zoneHaze) * t
+			zoneGlare += (look.Glare - zoneGlare) * t
+		end
+	end
+end
+
+local function getZoneAtmosphere(): Atmosphere
+	if zoneAtmosphere and zoneAtmosphere.Parent == Lighting then
+		return zoneAtmosphere
+	end
+	-- Un seul Atmosphere est rendu : on reprend celui du lieu s'il existe.
+	local atmo = Lighting:FindFirstChildOfClass("Atmosphere")
+	if not atmo then
+		atmo = Instance.new("Atmosphere")
+		atmo.Name = "SeasonAtmosphere"
+		atmo.Parent = Lighting
+	end
+	zoneAtmosphere = atmo
+	return atmo :: Atmosphere
 end
 
 local function smoothstep(edge0: number, edge1: number, x: number): number
@@ -125,7 +176,7 @@ local function updateClock(_dt: number?)
 	local cycle, offset = dayCycleSeconds, dayStartOffset
 	local clockTime = Lighting.ClockTime
 	if cycle and offset then
-		clockTime = ((workspace:GetServerTimeNow() + offset) % cycle) / cycle * 24
+		clockTime = if workspace:GetAttribute("WorldEvent") == "Eclipse" then 0 else ((workspace:GetServerTimeNow() + offset) % cycle) / cycle * 24
 		Lighting.ClockTime = clockTime
 	end
 
@@ -142,19 +193,18 @@ local function updateClock(_dt: number?)
 
 	local cc = getNightGrading()
 	cc.Brightness = -0.09 * night - 0.03 * rain * (1 - night)
-	cc.Contrast = 0.16 * night + 0.04 * rain
-	cc.Saturation = -0.14 * night - 0.08 * rain
-	local dayTint = DAY_TINT:Lerp(RAIN_TINT, rain * 0.75)
+	cc.Contrast = zoneContrast + 0.16 * night + 0.04 * rain
+	cc.Saturation = zoneSaturation - 0.14 * night - 0.08 * rain
+	local dayTint = zoneTint:Lerp(RAIN_TINT, rain * 0.75)
 	cc.TintColor = dayTint:Lerp(NIGHT_TINT, night)
 
-	local atmo = Lighting:FindFirstChild("SeasonAtmosphere")
-	if atmo and atmo:IsA("Atmosphere") then
-		local dayColorAttr = atmo:GetAttribute("DayColor")
-		local baseDayColor = if typeof(dayColorAttr) == "Color3" then dayColorAttr else DAY_ATMO_FALLBACK
-		local dayColor = baseDayColor:Lerp(RAIN_ATMO_COLOR, rain * 0.65)
-		atmo.Color = dayColor:Lerp(NIGHT_ATMO_COLOR, night)
-		atmo.Decay = dayColor:Lerp(NIGHT_ATMO_DECAY, night)
-	end
+	local atmo = getZoneAtmosphere()
+	local dayColor = zoneAtmoColor:Lerp(RAIN_ATMO_COLOR, rain * 0.65)
+	atmo.Color = dayColor:Lerp(NIGHT_ATMO_COLOR, night)
+	atmo.Decay = zoneAtmoDecay:Lerp(NIGHT_ATMO_DECAY, night)
+	atmo.Density = zoneDensity
+	atmo.Haze = zoneHaze
+	atmo.Glare = zoneGlare * (1 - night)
 end
 
 -- ============================================================
@@ -876,11 +926,14 @@ local function updateWeather(dt: number, cameraCFrame: CFrame)
 		underCover = workspace:Raycast(cameraPosition, SHELTER_RAY, shelterParams) ~= nil
 	end
 
-	local precipitation = workspace:GetAttribute("Precipitation")
-	local rainIntensityAttr = workspace:GetAttribute("RainIntensity")
-	local rawRainIntensity = if precipitation == "Rain"
-		then (if typeof(rainIntensityAttr) == "number" then math.clamp(rainIntensityAttr, 0, 1) else 0.75)
-		else 0
+	zoneLookTimer -= dt
+	if zoneLookTimer <= 0 then
+		zoneLookTimer = ZONE_LOOK_SECONDS
+		blendZoneLook(cameraPosition)
+		zoneInfo = SeasonZones.Info(cameraPosition)
+	end
+	local precipitation = zoneInfo.Precipitation
+	local rawRainIntensity = SeasonZones.RainAt(cameraPosition)
 	local targetRainLevel = if underCover then 0 else rawRainIntensity
 	local alpha = math.min(dt * RATE_SMOOTHING, 1)
 	if underCover then
@@ -889,7 +942,7 @@ local function updateWeather(dt: number, cameraCFrame: CFrame)
 		smoothedRainLevel += (targetRainLevel - smoothedRainLevel) * alpha
 	end
 
-	local ambientFx = workspace:GetAttribute("SeasonAmbientFx")
+	local ambientFx = zoneInfo.AmbientFx
 	local windAccel = wind * 0.45
 	local farRainEmitter: ParticleEmitter? = nil
 	for _, weather in ipairs(weathers) do
@@ -917,7 +970,8 @@ local function updateWeather(dt: number, cameraCFrame: CFrame)
 
 	-- Pluie dense de proximité + brume humide + gouttes 3D qui éclaboussent au sol.
 	local rainActive = not underCover and smoothedRainLevel > 0.02
-	local isHeavyRain = workspace:GetAttribute("RainHeavy") == true or smoothedRainLevel >= 0.7
+	-- RainHeavy est global : la bruine d'été ne doit pas déclencher l'averse lourde.
+	local isHeavyRain = smoothedRainLevel >= 0.7
 	local heavyRainTriggered = rainActive and isHeavyRain and not wasHeavyRain
 	wasHeavyRain = rainActive and isHeavyRain
 
@@ -1012,7 +1066,7 @@ local function updateWeather(dt: number, cameraCFrame: CFrame)
 	end
 
 	if debrisEmitter then
-		local season = (workspace:GetAttribute("CurrentSeason") :: string?) or "Printemps"
+		local season = zoneInfo.Name
 		if season ~= lastDebrisSeason then
 			lastDebrisSeason = season
 			debrisEmitter.Color = DEBRIS_COLORS[season] or DEBRIS_COLORS.Printemps

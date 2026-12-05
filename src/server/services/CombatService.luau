@@ -1424,7 +1424,9 @@ local function passiveCamouflageTick()
 end
 
 -- Remplacé par ProgressionService au démarrage (évite un require circulaire).
-function CombatService.EvolutionPointsHook(_player: Player, _amount: number) end
+function CombatService.EvolutionPointsHook(_player: Player, _amount: number): number
+	return 0
+end
 
 -- Remplacé par AnimalService au démarrage : libère une proie tenue par un animal (langue du
 -- caméléon). Retourne vrai si le joueur était tenu.

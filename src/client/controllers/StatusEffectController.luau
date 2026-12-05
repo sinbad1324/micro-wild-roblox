@@ -12,6 +12,7 @@ local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 
 local InsectData = require(ReplicatedStorage.shared.InsectData)
+local InsectBodyPlans = require(ReplicatedStorage.shared.InsectBodyPlans)
 local Remotes = require(ReplicatedStorage.shared.Remotes)
 
 local StatusEffectController = {}
@@ -181,7 +182,8 @@ function StatusEffectController.Start()
 			end
 			local bodyTemp = (player:GetAttribute("BodyTemperature") :: number?) or 20
 			local species = InsectData[(player:GetAttribute("Species") :: string?) or ""]
-			local cold = species ~= nil and bodyTemp < species.IdealTempMin
+			local mutation = InsectBodyPlans.Mutations[(player:GetAttribute("Mutation") :: string?) or ""]
+			local cold = species ~= nil and bodyTemp < species.IdealTempMin - (mutation and mutation.ColdResist or 0)
 			if cold ~= wasCold then
 				wasCold = cold
 				frost.TintColor = if cold then FROST_TINT else NEUTRAL_TINT

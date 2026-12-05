@@ -20,7 +20,12 @@ local RunService = game:GetService("RunService")
 local ServerScriptService = game:GetService("ServerScriptService")
 
 local InsectData = require(ReplicatedStorage.shared.InsectData)
+local InsectBodyPlans = require(ReplicatedStorage.shared.InsectBodyPlans)
+local WorldEvents = require(ReplicatedStorage.shared.WorldEvents)
+local Stealth = require(ReplicatedStorage.shared.Stealth)
+local Difficulty = require(ReplicatedStorage.shared.Difficulty)
 local SeasonConfig = require(ReplicatedStorage.shared.SeasonConfig)
+local SeasonZones = require(ReplicatedStorage.shared.SeasonZones)
 local AbilityCatalog = require(ReplicatedStorage.shared.AbilityCatalog)
 local GameConstants = require(ServerScriptService.constant.GameConstants)
 local MathUtils = require(ServerScriptService.utils.MathUtils)
@@ -60,6 +65,7 @@ local SUFFOCATE_WARNING = 35 -- avertissement sous ce niveau
 local OUT_OF_WATER_SLOW = 0.2 -- un poisson hors de l'eau ne fait que se débattre
 local OUT_OF_WATER_MODIFIER_KEY = "OutOfWater"
 local SWIM_DRINK_PER_SECOND = 3
+local SNOW_MODIFIER_KEY = "Neige"
 
 -- Listes taguées relues UNE fois par tick (pas une allocation par joueur et par fonction).
 local warmSpots: { Instance } = {}
@@ -73,6 +79,11 @@ local undergroundParams = RaycastParams.new()
 undergroundParams.FilterType = Enum.RaycastFilterType.Include
 undergroundParams.FilterDescendantsInstances = { workspace.Terrain }
 undergroundParams.IgnoreWater = true
+
+-- Matériau sous les pattes (neige, glace) : raycast vers le bas, personnage exclu.
+local floorParams = RaycastParams.new()
+floorParams.FilterType = Enum.RaycastFilterType.Exclude
+floorParams.IgnoreWater = true
 
 local function isUnderground(rootPart: BasePart): boolean
 	return workspace:Raycast(rootPart.Position, Vector3.new(0, 30, 0), undergroundParams) ~= nil
@@ -105,25 +116,27 @@ local function getWarmthBonus(player: Player, rootPart: BasePart): number
 	return bonus
 end
 
-local function isInPondZoneXZ(position: Vector3): boolean
+-- Zone d'eau (PondZone) contenant le point sur XZ, ou nil.
+local function pondZoneAtXZ(position: Vector3): BasePart?
 	for _, zonePart in ipairs(pondZones) do
 		if zonePart:IsA("BasePart") then
 			local relative = zonePart.CFrame:PointToObjectSpace(position)
 			local halfSize = zonePart.Size * 0.5
 			if math.abs(relative.X) <= halfSize.X and math.abs(relative.Z) <= halfSize.Z then
-				return true
+				return zonePart
 			end
 		end
 	end
-	return false
+	return nil
 end
 
-local function isPlayerSubmerged(rootPart: BasePart): boolean
+-- `floatY` : point de flottaison (centre du root ; ventre de l'homme-insecte, comme SwimController).
+local function isPlayerSubmerged(rootPart: BasePart, floatY: number): boolean
 	local waterLevel = workspace:GetAttribute("PondWaterLevel") :: number?
-	if not waterLevel or rootPart.Position.Y >= waterLevel then
+	if not waterLevel or floatY >= waterLevel then
 		return false
 	end
-	return isInPondZoneXZ(rootPart.Position)
+	return pondZoneAtXZ(rootPart.Position) ~= nil
 end
 
 local function isPlayerSheltered(player: Player, rootPart: BasePart): boolean
@@ -169,7 +182,8 @@ end
 
 local function advanceDayNightCycle()
 	local now = (workspace:GetServerTimeNow() + DAY_START_OFFSET_SECONDS) % DAY_NIGHT_CYCLE_SECONDS
-	Lighting.ClockTime = (now / DAY_NIGHT_CYCLE_SECONDS) * 24
+	-- Éclipse (WorldEventService) : nuit noire en plein jour, avec tous les effets de la nuit.
+	Lighting.ClockTime = if workspace:GetAttribute("WorldEvent") == "Eclipse" then 0 else (now / DAY_NIGHT_CYCLE_SECONDS) * 24
 end
 
 local function survivalTick(player: Player, seasonInfo: SeasonConfig.SeasonInfo, ambientTemp: number)
@@ -187,36 +201,59 @@ local function survivalTick(player: Player, seasonInfo: SeasonConfig.SeasonInfo,
 	local hunger = (player:GetAttribute("Hunger") :: number) or 100
 	local thirst = (player:GetAttribute("Thirst") :: number) or 100
 
-	local drainFactor = if stage == "Oeuf" then 0.1 elseif stage == "Cocon" then 0.2 else 1.0
+	local mode = Difficulty.Get(player:GetAttribute("Difficulty"))
+	local drainFactor = (if stage == "Oeuf" then 0.1 elseif stage == "Cocon" then 0.2 else 1.0) * mode.Drain
 	hunger = math.clamp(hunger - (HUNGER_PER_SECOND * TICK_SECONDS * drainFactor), 0, 100)
 	thirst = math.clamp(thirst - (THIRST_PER_SECOND * TICK_SECONDS * drainFactor * seasonInfo.ThirstDrainMultiplier), 0, 100)
 
 	local inShelter = isPlayerSheltered(player, rootPart)
 	player:SetAttribute("InShelterOrColony", inShelter)
-	local rainIntensity = if not inShelter and workspace:GetAttribute("Precipitation") == "Rain"
-		then math.clamp((workspace:GetAttribute("RainIntensity") :: number?) or 0.6, 0, 1)
+	local floatY = rootPart.Position.Y - (if player:GetAttribute("Transformed") == true then rootPart.Size.Y * 0.25 else 0)
+	local inWater = isPlayerSubmerged(rootPart, floatY)
+	-- Événement du monde (WorldEventService) : ses effets ne touchent que les insectes à découvert.
+	local event = if inShelter then nil else WorldEvents.Get(workspace:GetAttribute("WorldEvent"))
+	if event and event.ThirstMult then
+		thirst = math.clamp(thirst - THIRST_PER_SECOND * TICK_SECONDS * drainFactor * seasonInfo.ThirstDrainMultiplier * (event.ThirstMult - 1), 0, 100)
+	end
+	local windFactor = if event then (event.OutdoorSpeed or 1) * (if species.CanFly then event.FlyerSpeed or 1 else 1) else 1
+	if windFactor < 1 then
+		MovementService.AddModifier(player, "WorldEvent", "Multiplier", windFactor)
+	else
+		MovementService.RemoveModifier(player, "WorldEvent")
+	end
+	-- Pluie globale atténuée par la zone (Hiver : jamais de pluie, il neige).
+	local rainIntensity = if not inShelter and seasonInfo.Precipitation == "Rain"
+		then math.clamp(((workspace:GetAttribute("RainIntensity") :: number?) or 0) * seasonInfo.RainFactor, 0, 1)
 		else 0
 	if rainIntensity > 0 then
 		-- Sous la pluie à découvert : les gouttelettes réhydratent doucement l'insecte et rafraîchissent l'air.
 		thirst = math.clamp(thirst + 0.35 * rainIntensity * TICK_SECONDS, 0, 100)
 	end
-	local outdoorTemp = ambientTemp - 2.5 * rainIntensity
+	local outdoorTemp = ambientTemp - 2.5 * rainIntensity + (if event then event.OutdoorTemp or 0 else 0)
 	local targetTemp = if inShelter then math.max(GameConstants.SHELTER_TEMPERATURE, ambientTemp) else outdoorTemp
+	if inWater then
+		-- L'eau sous la glace reste froide mais ne gèle pas : les nids aquatiques de l'Hiver survivent.
+		targetTemp = math.max(targetTemp, GameConstants.SHELTER_TEMPERATURE)
+	end
 	targetTemp += getWarmthBonus(player, rootPart)
 	local bodyTemp = (player:GetAttribute("BodyTemperature") :: number) or 20
 	local tempRate = if inShelter then TEMP_RATE_SHELTER else TEMP_RATE_OUTSIDE
 	bodyTemp = MathUtils.Lerp(bodyTemp, targetTemp, 1 - (1 - tempRate) ^ TICK_SECONDS)
 
-	if bodyTemp > species.IdealTempMax then
+	-- Mutations "Adapté au froid / à la chaleur" : élargissent la plage de confort de l'espèce.
+	local mutation = InsectBodyPlans.Mutations[(player:GetAttribute("Mutation") :: string?) or ""]
+	local tempMin = species.IdealTempMin - (mutation and mutation.ColdResist or 0)
+	local tempMax = species.IdealTempMax + (mutation and mutation.HeatResist or 0)
+	if bodyTemp > tempMax then
 		-- Surchauffe : la soif descend bien plus vite (GDD section 3).
 		thirst = math.clamp(thirst - OVERHEAT_THIRST_PER_SECOND * TICK_SECONDS, 0, 100)
 	end
 
-	local isHypothermic = bodyTemp < species.IdealTempMin
+	local isHypothermic = bodyTemp < tempMin
 	player:SetAttribute("FlightBlocked", isHypothermic)
 	if isHypothermic then
 		MovementService.AddModifier(player, HYPOTHERMIA_MODIFIER_KEY, "Multiplier", 0.5)
-		local severity = math.clamp((species.IdealTempMin - bodyTemp) / 10, 0.2, 1)
+		local severity = math.clamp((tempMin - bodyTemp) / 10, 0.2, 1)
 		humanoid:TakeDamage(HYPOTHERMIA_DAMAGE_PER_SECOND * severity * TICK_SECONDS)
 	else
 		MovementService.RemoveModifier(player, HYPOTHERMIA_MODIFIER_KEY)
@@ -227,8 +264,7 @@ local function survivalTick(player: Player, seasonInfo: SeasonConfig.SeasonInfo,
 	local aquaticYoung = stage ~= "Adulte" and (GameConstants.AQUATIC_LARVA_SPECIES[speciesId] == true or species.Category == "Aquatique")
 	local breathing = Breathing.For(speciesId, aquaticYoung)
 	local waterLevel = workspace:GetAttribute("PondWaterLevel") :: number?
-	local inWater = isPlayerSubmerged(rootPart)
-	local depth = if waterLevel and inWater then waterLevel - rootPart.Position.Y else 0
+	local depth = if waterLevel and inWater then waterLevel - floatY else 0
 	-- Bon milieu pour respirer ? (l'oeuf et le cocon, immobiles au nid, ne s'asphyxient pas)
 	local canBreathe: boolean
 	if stage == "Oeuf" or stage == "Cocon" then
@@ -266,13 +302,32 @@ local function survivalTick(player: Player, seasonInfo: SeasonConfig.SeasonInfo,
 		MovementService.RemoveModifier(player, OUT_OF_WATER_MODIFIER_KEY)
 	end
 
-	-- Boire en nageant / en patinant sur la mare (sauf gelée en hiver).
-	if (species.CanSwim or species.CanWalkOnWater) and workspace:GetAttribute("PondFrozenNow") ~= true then
-		local waterLevel = workspace:GetAttribute("PondWaterLevel") :: number?
-		if waterLevel and rootPart.Position.Y < waterLevel + 3 and isInPondZoneXZ(rootPart.Position) then
+	-- Boire en nageant / en patinant (sauf sur une eau gelée de l'Hiver).
+	-- Pieds (et non centre) : un homme-insecte qui patine a le centre bien au-dessus de l'eau.
+	local feetY = rootPart.Position.Y - humanoid.HipHeight - rootPart.Size.Y / 2
+	if (species.CanSwim or species.CanWalkOnWater) and waterLevel and feetY < waterLevel + 2.5 then
+		local zone = pondZoneAtXZ(rootPart.Position)
+		if zone and zone:GetAttribute("Frozen") ~= true then
 			thirst = math.clamp(thirst + SWIM_DRINK_PER_SECOND * TICK_SECONDS, 0, 100)
 		end
 	end
+
+	-- Neige / glace sous les pattes : la marche ralentit (pas à l'abri).
+	floorParams.FilterDescendantsInstances = { character :: Model }
+	local floorHit = workspace:Raycast(rootPart.Position, Vector3.new(0, -(rootPart.Size.Y / 2 + humanoid.HipHeight + 3), 0), floorParams)
+	local onSnow = floorHit ~= nil and (floorHit.Material == Enum.Material.Snow or floorHit.Material == Enum.Material.Glacier)
+	if onSnow and not inShelter then
+		MovementService.AddModifier(player, SNOW_MODIFIER_KEY, "Multiplier", SeasonConfig.SNOW_WALK_MULTIPLIER)
+	else
+		MovementService.RemoveModifier(player, SNOW_MODIFIER_KEY)
+	end
+
+	-- Discrétion face aux prédateurs (shared/Stealth) : valeur de base, la nuit et l'abri sont ajoutés par les IA.
+	player:SetAttribute("Detectability", math.round(Stealth.Base({
+		CarryingFood = player:GetAttribute("CarriedFoodType") ~= nil,
+		Camouflaged = (character :: Model):GetAttribute("Camouflaged") ~= nil,
+		MutationStealth = (mutation and mutation.Stealth or 1) * mode.Detect,
+	}) * 20) / 20)
 
 	-- Déshydratation : ralentissement (la vision trouble est gérée côté client).
 	if thirst < 15 then
@@ -313,16 +368,16 @@ function SurvivalService.Start()
 		while true do
 			task.wait(TICK_SECONDS)
 
-			local currentSeasonName = (workspace:GetAttribute("CurrentSeason") :: string) or "Printemps"
-			local seasonInfo = SeasonConfig.Seasons[currentSeasonName] or SeasonConfig.Seasons.Printemps
 			local isNight = Lighting.ClockTime < 6 or Lighting.ClockTime > 19
-			local ambientTemp = if isNight then seasonInfo.NightAmbientTemp else seasonInfo.DayAmbientTemp
-			workspace:SetAttribute("PondFrozenNow", seasonInfo.PondFrozen)
 			warmSpots = CollectionService:GetTagged("WarmSpot")
 			pondZones = CollectionService:GetTagged("PondZone")
 			shelters = CollectionService:GetTagged("Shelter")
 
 			for _, player in ipairs(Players:GetPlayers()) do
+				-- Saison de la zone où se trouve le joueur (Printemps tant qu'il n'a pas de corps).
+				local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart") :: BasePart?
+				local seasonInfo = if root then SeasonZones.Info(root.Position) else SeasonConfig.Seasons.Printemps
+				local ambientTemp = if isNight then seasonInfo.NightAmbientTemp else seasonInfo.DayAmbientTemp
 				local ok, err = pcall(survivalTick, player, seasonInfo, ambientTemp)
 				if not ok then
 					warn("[SurvivalService] " .. player.Name .. " : " .. tostring(err))

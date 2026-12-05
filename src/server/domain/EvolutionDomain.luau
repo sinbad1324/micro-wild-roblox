@@ -10,6 +10,7 @@ local InsectData = require(ReplicatedStorage.shared.InsectData)
 local EvolutionTraits = require(ReplicatedStorage.shared.EvolutionTraits)
 local JumpProfiles = require(ReplicatedStorage.shared.JumpProfiles)
 local InsectForms = require(ReplicatedStorage.shared.InsectForms)
+local InsectBodyPlans = require(ReplicatedStorage.shared.InsectBodyPlans)
 local GameConstants = require(ServerScriptService.constant.GameConstants)
 local MovementService = require(ServerScriptService.services.MovementService)
 local InsectVisualService = require(ServerScriptService.services.InsectVisualService)
@@ -73,7 +74,8 @@ function EvolutionDomain.GetLevel(player: Player): number
 end
 
 function EvolutionDomain.GetLevelScale(player: Player): number
-	return 1 + LEVEL_SCALE_STEP * (EvolutionDomain.GetLevel(player) - 1)
+	local mutation = InsectBodyPlans.Mutations[(player:GetAttribute("Mutation") :: string?) or ""]
+	return (1 + LEVEL_SCALE_STEP * (EvolutionDomain.GetLevel(player) - 1)) * (mutation and mutation.Scale or 1)
 end
 
 -- Niveau + traits de branche + caste (EvolutionTraits).

@@ -27,6 +27,8 @@ local InsectData = require(ReplicatedStorage.shared.InsectData)
 local NestPieces = require(ReplicatedStorage.shared.NestPieces)
 local Remotes = require(ReplicatedStorage.shared.Remotes)
 local WorldLayout = require(ReplicatedStorage.shared.WorldLayout)
+local SeasonConfig = require(ReplicatedStorage.shared.SeasonConfig)
+local Difficulty = require(ReplicatedStorage.shared.Difficulty)
 local GameConstants = require(ServerScriptService.constant.GameConstants)
 local GrowthAndNestService = require(ServerScriptService.services.GrowthAndNestService)
 local ProgressionService = require(ServerScriptService.services.ProgressionService)
@@ -34,7 +36,7 @@ local ProgressionService = require(ServerScriptService.services.ProgressionServi
 local NestBuildingService = {}
 
 local TAG = "BuildMaterial"
-local NODE_COUNT = 170
+local NODE_COUNT = math.round(170 * WorldLayout.MAP_SCALE) -- 170 pour une carte de 4000
 local NODE_RESPAWN_SECONDS = 45
 local PROMPT_DISTANCE = 9
 local SERVER_DISTANCE_TOLERANCE = 8
@@ -239,6 +241,11 @@ local function scatterNodes()
 	params.IgnoreWater = false
 	local rng = Random.new(1120)
 	local biomes = { WorldLayout.STUMP_CENTER, WorldLayout.PRAIRIE_CENTER, WorldLayout.ROCKS_CENTER, WorldLayout.OAK_CENTER, WorldLayout.POND_CENTER, WorldLayout.SPAWN_POSITION }
+	-- Clairières des arbres colossaux et ruines : des matériaux dans chaque zone de saison.
+	for _, season in ipairs(SeasonConfig.Order) do
+		table.insert(biomes, WorldLayout.COLOSSAL_TREES[season])
+		table.insert(biomes, WorldLayout.RUINS[season])
+	end
 	local limit = WorldLayout.MAP_HALF - 30
 	local placed = 0
 	for _ = 1, NODE_COUNT * 3 do
@@ -492,6 +499,47 @@ local function onBuildRequest(player: Player, action: unknown, a: unknown, b: un
 	end
 end
 
+-- Orage (WorldEventService) : un nid exposé et laissé sans défenseur perd quelques pièces, sans
+-- remboursement. Les nids souterrains (Terre) et aquatiques sont à l'abri, comme dans la nature.
+local STORM_PROTECTED_THEMES = { Terre = true, Aquatique = true }
+local STORM_MAX_LOSS = 3
+local STORM_LOSS_RATIO = 0.2
+
+function NestBuildingService.StormDamage()
+	for _, nest in pairs(GrowthAndNestService.ActiveNests) do
+		local model: Model? = nest.Model
+		local container = model and model:FindFirstChild("Construction")
+		local pieces = container and container:GetChildren() or {}
+		if #pieces == 0 or STORM_PROTECTED_THEMES[NestPieces.ThemeFor(nest.SpeciesId, (InsectData[nest.SpeciesId] or {} :: any).Category)] then
+			continue
+		end
+		local family = {}
+		local defended = false
+		for _, player in ipairs(Players:GetPlayers()) do
+			if player:GetAttribute("FamilyId") == nest.FamilyId then
+				table.insert(family, player)
+				local root = getActiveRoot(player)
+				if root and (root.Position - nest.Position).Magnitude <= GameConstants.NEST_RADIUS * BUILDER_REACH_FACTOR then
+					defended = true
+				end
+			end
+		end
+		local message
+		if defended then
+			message = "🛡️ Vous avez protégé votre nid de l'orage : aucune pièce perdue !"
+		else
+			local lost = math.min(STORM_MAX_LOSS, math.max(1, math.floor(#pieces * STORM_LOSS_RATIO)))
+			for _ = 1, lost do
+				table.remove(pieces, math.random(1, #pieces)):Destroy()
+			end
+			message = string.format("⛈️ L'orage a arraché %d pièce(s) de votre nid laissé sans défense.", lost)
+		end
+		for _, player in ipairs(family) do
+			notify(player, message, if defended then "success" else "warning")
+		end
+	end
+end
+
 -- Sécrétion : abeilles (cire) et araignées (soie) fabriquent elles-mêmes leur matériau, si nourries.
 local function secreteTick()
 	for _, player in ipairs(Players:GetPlayers()) do
@@ -512,7 +560,7 @@ local function healTick()
 	local now = os.clock()
 	for _, player in ipairs(Players:GetPlayers()) do
 		local familyId = player:GetAttribute("FamilyId")
-		if type(familyId) ~= "string" then
+		if type(familyId) ~= "string" or not Difficulty.Get(player:GetAttribute("Difficulty")).NestHeal then
 			continue
 		end
 		local _, nest = familyNest(familyId)

@@ -17,12 +17,62 @@ local ServerScriptService = game:GetService("ServerScriptService")
 local GameConstants = require(ServerScriptService.constant.GameConstants)
 local FoodData = require(ReplicatedStorage.shared.FoodData)
 local WorldLayout = require(ReplicatedStorage.shared.WorldLayout)
+local SeasonConfig = require(ReplicatedStorage.shared.SeasonConfig)
+local SeasonZones = require(ReplicatedStorage.shared.SeasonZones)
 
 local WorldGenerationService = {}
 
 -- Graine fixe : la carte doit être strictement reproductible d'un boot serveur à l'autre
 -- (math.random est ré-amorcé aléatoirement par le moteur, Random.new(seed) ne l'est jamais).
-local rng = Random.new(1992417)
+local rng = Random.new(WorldLayout.WORLD_SEED)
+
+-- Mise à l'échelle de la carte (WorldLayout.MAP_SCALE) : S() pour toute coordonnée horizontale
+-- posée à la main (écrite pour une carte de 4000), scaledCount() pour les semis aléatoires.
+-- Jamais pour la taille des objets, les hauteurs, ni les décalages internes à un élément.
+local S = WorldLayout.Scale
+local function scaledCount(n: number): number
+	return math.max(1, math.round(n * WorldLayout.MAP_SCALE))
+end
+
+-- Matériau de sol de la zone de saison (les couleurs de matériau du Terrain sont globales :
+-- de l'herbe "Grass" printanière dans une autre zone y paraîtrait fausse).
+local function groundMaterialAt(x: number, z: number): Enum.Material
+	return SeasonConfig.Seasons[SeasonZones.At(Vector3.new(x, 0, z))].Look.GroundMaterial
+end
+
+local function isGroundMaterial(material: Enum.Material): boolean
+	return material == Enum.Material.Grass or material == Enum.Material.LeafyGrass or material == Enum.Material.Ground
+end
+
+-- Sites réservés (arbres colossaux + clairière du nid, ruines) : aucun relief ne doit les enterrer,
+-- le nid PNJ y exige un sol plat (NpcMotherService.findLandSite : ±6 studs de GROUND_TOP_Y).
+type ReservedSite = { X: number, Z: number, Radius: number }
+local RESERVED_SITES: { ReservedSite } = {}
+for _, season in ipairs(SeasonConfig.Order) do
+	local tree = WorldLayout.COLOSSAL_TREES[season]
+	local nest = tree + WorldLayout.COLOSSAL_NEST_OFFSET
+	local ruin = WorldLayout.RUINS[season]
+	table.insert(RESERVED_SITES, { X = tree.X, Z = tree.Z, Radius = WorldLayout.COLOSSAL_TREE_CLEAR_RADIUS })
+	table.insert(RESERVED_SITES, { X = nest.X, Z = nest.Z, Radius = 40 })
+	table.insert(RESERVED_SITES, { X = ruin.X, Z = ruin.Z, Radius = 50 })
+end
+
+-- Vrai si un relief de rayon horizontal au sol "reach" centré en (x, z) empiète sur un site réservé.
+local function touchesReservedSite(x: number, z: number, reach: number): boolean
+	for _, site in ipairs(RESERVED_SITES) do
+		local dx, dz = x - site.X, z - site.Z
+		local limit = site.Radius + reach
+		if dx * dx + dz * dz < limit * limit then
+			return true
+		end
+	end
+	return false
+end
+
+-- Emprise au sol d'une calotte de sphère de rayon "radius" qui dépasse de "height" studs.
+local function capFootprint(radius: number, height: number): number
+	return math.sqrt(math.max(0, 2 * radius * height - height * height))
+end
 
 local GROUND_TOP_Y = WorldLayout.GROUND_TOP_Y
 local GROUND_BOTTOM_Y = WorldLayout.GROUND_BOTTOM_Y
@@ -237,7 +287,14 @@ local function groundHeightAt(x: number, z: number): number
 end
 
 -- Colline douce : sphère enterrée dont seule une calotte de "height" studs dépasse du sol.
+-- Herbe/terre prennent le matériau de sol de la zone ; aucune colline sur un site réservé.
 local function addHill(x: number, z: number, radius: number, height: number, material: Enum.Material)
+	if touchesReservedSite(x, z, capFootprint(radius, height)) then
+		return
+	end
+	if isGroundMaterial(material) then
+		material = groundMaterialAt(x, z)
+	end
 	local centerY = GROUND_TOP_Y + height - radius
 	workspace.Terrain:FillBall(Vector3.new(x, centerY, z), radius, material)
 	table.insert(mounds, { X = x, Z = z, CenterY = centerY, Radius = radius, Dip = false })
@@ -301,6 +358,17 @@ local function pickSpot(center: Vector3, minRadius: number, maxRadius: number, m
 	return nil
 end
 
+-- Position libre posée sur le relief dans le quadrant d'une zone de saison, ou nil.
+local function zoneSpot(season: SeasonConfig.SeasonName, margin: number): Vector3?
+	for _ = 1, 8 do
+		local x, z = SeasonZones.RandomPoint(season, rng)
+		if isFree(x, z, margin) then
+			return Vector3.new(x, groundHeightAt(x, z), z)
+		end
+	end
+	return nil
+end
+
 -- Le décor (hors contrat) cède la main régulièrement pour ne pas figer le boot serveur.
 local heavySteps = 0
 local function breathe()
@@ -314,15 +382,39 @@ end
 -- Sol + relief
 -- ============================================================
 
--- Sol : grande plaine herbeuse, remplie par dalles pour ne jamais demander un bloc géant d'un coup.
+-- Sol : une plaine par zone de saison (matériau de la zone), coupée sur les axes X=0 et Z=0 et
+-- remplie par dalles de ~1000 studs max pour ne jamais demander un bloc géant d'un coup.
 local function generateGround(root: Folder)
-	local tiles = 5
-	local tileSize = MAP_SIZE / tiles
-	for ix = 0, tiles - 1 do
-		for iz = 0, tiles - 1 do
-			local minX = -MAP_HALF + ix * tileSize
-			local minZ = -MAP_HALF + iz * tileSize
-			fillBox(minX, minX + tileSize, GROUND_BOTTOM_Y, GROUND_TOP_Y, minZ, minZ + tileSize, Enum.Material.Grass)
+	local tiles = math.ceil(MAP_HALF / 1000)
+	local tileSize = MAP_HALF / tiles
+	for _, sx in ipairs({ -1, 1 }) do
+		for _, sz in ipairs({ -1, 1 }) do
+			local material = groundMaterialAt(sx, sz)
+			for ix = 0, tiles - 1 do
+				for iz = 0, tiles - 1 do
+					local x0, x1 = sx * ix * tileSize, sx * (ix + 1) * tileSize
+					local z0, z1 = sz * iz * tileSize, sz * (iz + 1) * tileSize
+					fillBox(math.min(x0, x1), math.max(x0, x1), GROUND_BOTTOM_Y, GROUND_TOP_Y, math.min(z0, z1), math.max(z0, z1), material)
+				end
+			end
+		end
+	end
+
+	-- Transition douce : dans la bande BLEND_WIDTH de chaque axe, plaques (12-32 studs, une couche
+	-- de voxel en surface) du matériau de la zone VOISINE, plus denses près de l'axe. Posées avant
+	-- l'eau et le relief : les bassins les recreusent, les collines les recouvrent.
+	local blend = SeasonZones.BLEND_WIDTH
+	for _ = 1, scaledCount(600) do
+		for axis = 1, 2 do
+			local side = if rng:NextNumber() < 0.5 then -1 else 1
+			local offset = side * (rng:NextNumber() ^ 2) * blend -- carré : densité décroissante loin de l'axe
+			local along = rng:NextNumber(-MAP_HALF + 20, MAP_HALF - 20)
+			local half = rng:NextInteger(3, 8) * 2 -- 12 à 32 studs de côté
+			local x = math.round((if axis == 1 then offset else along) / 4) * 4
+			local z = math.round((if axis == 1 then along else offset) / 4) * 4
+			-- Matériau du quadrant d'en face, de l'autre côté de l'axe traversé.
+			local material = if axis == 1 then groundMaterialAt(-side, z) else groundMaterialAt(x, -side)
+			fillBox(x - half, x + half, GROUND_TOP_Y - 4, GROUND_TOP_Y, z - half, z + half, material)
 		end
 	end
 
@@ -351,6 +443,15 @@ end
 -- Montagne praticable : empilement de calottes (herbe -> roche -> sommet) avec radius >= height
 -- pour rester 100% ancré dans le sol et compatible avec groundHeightAt().
 local function addMountain(x: number, z: number, radius: number, height: number, peakMaterial: Enum.Material?)
+	-- Tout ou rien : pas de montagne amputée par un site réservé.
+	local reach = math.max(
+		capFootprint(radius + 45, math.max(22, math.floor(height * 0.42))),
+		capFootprint(radius + 18, math.max(36, math.floor(height * 0.74))),
+		capFootprint(radius, height)
+	)
+	if touchesReservedSite(x, z, reach) then
+		return
+	end
 	addHill(x, z, radius + 45, math.max(22, math.floor(height * 0.42)), Enum.Material.Grass)
 	addHill(x, z, radius + 18, math.max(36, math.floor(height * 0.74)), Enum.Material.Rock)
 	addHill(x, z, radius, height, peakMaterial or Enum.Material.Slate)
@@ -366,12 +467,23 @@ local function addColossalMountain(
 	rockMat: Enum.Material,
 	snowCapped: boolean
 )
-	-- 1) Large socle de piémont
-	addHill(x, z, baseRadius + 70, math.max(32, math.floor(peakHeight * 0.34)), Enum.Material.Grass)
-	-- 2) Contreforts latéraux (épaulements rocheux élargissant le massif)
 	local buttressDist = math.floor(baseRadius * 0.48)
 	local buttressR = math.max(125, math.floor(baseRadius * 0.78))
 	local buttressH = math.max(54, math.floor(peakHeight * 0.56))
+	-- Tout ou rien (l'aiguille de generateLandmarks saute aussi : elle exige un massif dessous).
+	local flankH = math.floor(peakHeight * 0.78)
+	local reach = math.max(
+		capFootprint(baseRadius + 70, math.max(32, math.floor(peakHeight * 0.34))),
+		buttressDist + 22 + capFootprint(buttressR, buttressH),
+		capFootprint(math.max(flankH + 18, baseRadius + 24), flankH),
+		capFootprint(math.max(peakHeight + 12, baseRadius), peakHeight)
+	)
+	if touchesReservedSite(x, z, reach) then
+		return
+	end
+	-- 1) Large socle de piémont
+	addHill(x, z, baseRadius + 70, math.max(32, math.floor(peakHeight * 0.34)), Enum.Material.Grass)
+	-- 2) Contreforts latéraux (épaulements rocheux élargissant le massif)
 	for _, offset in ipairs({
 		{ Dx = buttressDist, Dz = 20 },
 		{ Dx = -buttressDist, Dz = -18 },
@@ -404,6 +516,14 @@ local function addTerracedHill(
 )
 	local h1 = math.max(10, math.floor(totalHeight * 0.42))
 	local h2 = math.max(16, math.floor(totalHeight * 0.72))
+	local reach = 8 + math.max( -- + 8 : décalage des étages supérieurs
+		capFootprint(baseRadius + 24, h1),
+		capFootprint(math.max(h2 + 12, math.floor(baseRadius * 0.82)), h2),
+		capFootprint(math.max(totalHeight + 8, math.floor(baseRadius * 0.62)), totalHeight)
+	)
+	if touchesReservedSite(x, z, reach) then
+		return -- tout ou rien
+	end
 	addHill(x, z, baseRadius + 24, h1, baseMat)
 	addHill(x + 6, z - 4, math.max(h2 + 12, math.floor(baseRadius * 0.82)), h2, midMat)
 	addHill(x - 4, z + 5, math.max(totalHeight + 8, math.floor(baseRadius * 0.62)), totalHeight, topMat)
@@ -421,6 +541,8 @@ local function addRidge(
 	material: Enum.Material,
 	secondaryMat: Enum.Material?
 )
+	-- Extrémités mises à l'échelle par l'appelant : autant de collines en plus pour rester continue.
+	steps = scaledCount(steps)
 	for i = 0, steps do
 		local t = i / math.max(1, steps)
 		-- Profil en cloche le long de la crête (plus haut au centre, plus doux aux extrémités).
@@ -452,6 +574,10 @@ local function canPlaceHill(x: number, z: number, footprint: number): boolean
 	-- Grand Chêne (tronc + racines + chambre d'écorce)
 	local oakClear = TRUNK_RADIUS + 82 + footprint
 	if x * x + z * z < oakClear * oakClear then
+		return false
+	end
+	-- Arbres colossaux, clairières de leur nid, ruines
+	if touchesReservedSite(x, z, footprint) then
 		return false
 	end
 	-- Souche + galeries + tunnels + spawn
@@ -524,81 +650,78 @@ local function generateRelief()
 	local mud = Enum.Material.Mud
 
 	-- 1) Collines principales et dômes vallonnés entre les biomes (x, z, rayon, hauteur, matériau)
-	addHill(-540, 480, 145, 34, grass)
-	addHill(540, 520, 155, 38, grass)
-	addHill(-580, -520, 140, 32, leafy)
-	addHill(0, 880, 150, 36, grass)
-	addHill(-60, -960, 145, 34, leafy)
-	addHill(880, 120, 145, 35, grass)
-	addHill(-900, 120, 150, 36, leafy)
-	addHill(1460, -640, 130, 30, grass)
-	addHill(-360, 1460, 140, 32, grass)
-	addHill(360, -1460, 145, 34, leafy)
-	addHill(-1500, -540, 135, 30, leafy)
-	addHill(1520, 420, 130, 32, sandstone)
-	addHill(-760, 220, 145, 38, grass)
-	addHill(720, 260, 155, 42, grass)
-	addHill(440, -260, 130, 30, grass)
-	addHill(-420, -720, 135, 32, leafy)
-	addHill(880, -860, 135, 30, grass)
-	addHill(-120, 560, 130, 28, grass)
-	addHill(620, 860, 145, 36, sandstone)
-	addHill(-1040, 380, 145, 36, grass)
-	addHill(240, -1200, 135, 32, grass)
-	addHill(-840, -1400, 135, 30, leafy)
+	addHill(S(-540), S(480), 145, 34, grass)
+	addHill(S(540), S(520), 155, 38, grass)
+	addHill(S(-580), S(-520), 140, 32, leafy)
+	addHill(S(0), S(880), 150, 36, grass)
+	addHill(S(-60), S(-960), 145, 34, leafy)
+	addHill(S(880), S(120), 145, 35, grass)
+	addHill(S(-900), S(120), 150, 36, leafy)
+	addHill(S(1460), S(-640), 130, 30, grass)
+	addHill(S(-360), S(1460), 140, 32, grass)
+	addHill(S(360), S(-1460), 145, 34, leafy)
+	addHill(S(-1500), S(-540), 135, 30, leafy)
+	addHill(S(1520), S(420), 130, 32, sandstone)
+	addHill(S(-760), S(220), 145, 38, grass)
+	addHill(S(720), S(260), 155, 42, grass)
+	addHill(S(440), S(-260), 130, 30, grass)
+	addHill(S(-420), S(-720), 135, 32, leafy)
+	addHill(S(880), S(-860), 135, 30, grass)
+	addHill(S(-120), S(560), 130, 28, grass)
+	addHill(S(620), S(860), 145, 36, sandstone)
+	addHill(S(-1040), S(380), 145, 36, grass)
+	addHill(S(240), S(-1200), 135, 32, grass)
+	addHill(S(-840), S(-1400), 135, 30, leafy)
 
 	-- 2) Collines ondulées au cœur et en lisière de la Prairie Fleurie (Sud-Ouest)
-	addHill(-1380, 1060, 135, 28, grass)
-	addHill(-1020, 1340, 140, 30, leafy)
-	addHill(-1420, 1380, 150, 36, grass)
-	addHill(-960, 1020, 120, 22, grass)
-	addHill(-1560, 920, 145, 34, leafy)
-	addHill(-780, 1480, 155, 38, grass)
+	addHill(S(-1380), S(1060), 135, 28, grass)
+	addHill(S(-1020), S(1340), 140, 30, leafy)
+	addHill(S(-1420), S(1380), 150, 36, grass)
+	addHill(S(-960), S(1020), 120, 22, grass)
+	addHill(S(-1560), S(920), 145, 34, leafy)
+	addHill(S(-780), S(1480), 155, 38, grass)
 
 	-- 3) Crêtes vallonnées (chaînes de collines continues formant des reliefs naturels)
 	-- Crête Centrale-Ouest (entre le Chêne, la Souche et la Prairie)
-	addRidge(-320, -120, -880, 280, 4, 135, 36, grass, leafy)
+	addRidge(S(-320), S(-120), S(-880), S(280), 4, 135, 36, grass, leafy)
 	-- Crête du Nord (entre la Souche et la Mare)
-	addRidge(-620, -920, 380, -960, 5, 140, 38, leafy, grass)
+	addRidge(S(-620), S(-920), S(380), S(-960), 5, 140, 38, leafy, grass)
 	-- Crête du Sud (entre la Prairie, l'Oasis du Sud et les Rochers Arides)
-	addRidge(-520, 1140, -40, 1020, 4, 145, 36, grass, sandstone)
+	addRidge(S(-520), S(1140), S(-40), S(1020), 4, 145, 36, grass, sandstone)
 	-- Crête de l'Est (surplombant la plaine Est et le Bassin de la Cascade)
-	addRidge(640, -180, 1040, 420, 4, 145, 40, grass, rock)
+	addRidge(S(640), S(-180), S(1040), S(420), 4, 145, 40, grass, rock)
 	-- Crête Sauvage Nord-Ouest (au-dessus du Bassin de l'Ouest)
-	addRidge(-1580, -880, -1480, -320, 4, 135, 34, leafy, mud)
+	addRidge(S(-1580), S(-880), S(-1480), S(-320), 4, 135, 34, leafy, mud)
 	-- Crête des Dunes du Sud-Est (lisière des Rochers Arides)
-	addRidge(640, 1440, 1480, 720, 5, 140, 38, sandstone, sand)
+	addRidge(S(640), S(1440), S(1480), S(720), 5, 140, 38, sandstone, sand)
 
 	-- 4) Buttes à étages & Plateaux en terrasses (points de vue et perchoirs naturels)
-	addTerracedHill(-340, -420, 135, 44, grass, leafy, rock)
-	addTerracedHill(380, 360, 145, 48, grass, sandstone, rock)
-	addTerracedHill(-820, -260, 140, 46, leafy, ground, slate)
-	addTerracedHill(960, -380, 135, 44, grass, rock, slate)
-	addTerracedHill(-220, 1280, 150, 50, grass, leafy, rock)
-	addTerracedHill(1020, 680, 145, 48, sand, sandstone, rock)
-	addTerracedHill(-1540, 480, 145, 46, grass, leafy, slate)
-	addTerracedHill(460, -1520, 140, 46, leafy, rock, slate)
+	addTerracedHill(S(-340), S(-420), 135, 44, grass, leafy, rock)
+	addTerracedHill(S(380), S(360), 145, 48, grass, sandstone, rock)
+	addTerracedHill(S(-820), S(-260), 140, 46, leafy, ground, slate)
+	addTerracedHill(S(960), S(-380), 135, 44, grass, rock, slate)
+	addTerracedHill(S(-220), S(1280), 150, 50, grass, leafy, rock)
+	addTerracedHill(S(1020), S(680), 145, 48, sand, sandstone, rock)
+	addTerracedHill(S(-1540), S(480), 145, 46, grass, leafy, slate)
+	addTerracedHill(S(460), S(-1520), 140, 46, leafy, rock, slate)
 
-	-- 5) Semis procédural de ~85 collines, tertres moussus, dunes et buttes rocheuses sur toute la carte
-	for i = 1, 85 do
+	-- 5) Semis procédural de collines, tertres moussus, dunes et buttes rocheuses sur toute la carte
+	--    (85 pour une carte de 4000), matériaux tirés dans la palette de la zone de saison.
+	local zoneHillMaterials: { [string]: { Enum.Material } } = {
+		Printemps = { grass, grass, rock },
+		Ete = { leafy, sand, sandstone, rock },
+		Automne = { ground, mud, ground, rock },
+		Hiver = { Enum.Material.Snow, Enum.Material.Glacier, slate, rock },
+	}
+	for i = 1, scaledCount(85) do
 		local x = rng:NextInteger(-MAP_HALF + 220, MAP_HALF - 220)
 		local z = rng:NextInteger(-MAP_HALF + 220, MAP_HALF - 220)
 		local height = rng:NextInteger(14, 38)
 		local radius = rng:NextInteger(math.max(85, height * 3), 155)
 		local footprint = math.sqrt(2 * radius * height - height * height)
 		if canPlaceHill(x, z, footprint + 14) then
-			-- Matériau adapté au quadrant / biome local
-			local mat = grass
-			if x > 450 and z > 450 then
-				mat = if i % 3 == 0 then sand elseif i % 3 == 1 then sandstone else rock
-			elseif x < -350 and z < -350 then
-				mat = if i % 3 == 0 then mud elseif i % 2 == 0 then leafy else ground
-			elseif x > 500 and z < -200 then
-				mat = if i % 4 == 0 then rock elseif i % 2 == 0 then leafy else grass
-			else
-				mat = if i % 3 == 0 then leafy elseif i % 7 == 0 then ground else grass
-			end
-			addHill(x, z, radius, height, mat)
+			local palette = zoneHillMaterials[SeasonZones.At(Vector3.new(x, 0, z))]
+			addHill(x, z, radius, height, palette[i % #palette + 1])
 		end
 	end
 
@@ -606,54 +729,54 @@ local function generateRelief()
 	--    montagnes colossales à contreforts multiples et sommets enneigés culminant à 175–215 studs de Terrain
 	--    (+ aiguilles rocheuses jusqu'à ~300 studs).
 	-- Grand Massif de l'Est (domine la Cascade vers (1320, -260) sans empiéter sur le bassin)
-	addColossalMountain(1720, -260, 210, 195, rock, true)
-	addColossalMountain(1710, -820, 200, 180, slate, true)
-	addColossalMountain(1720, 560, 195, 175, sandstone, false)
-	addMountain(1560, 80, 155, 128, slate)
-	addMountain(1550, -560, 150, 124, rock)
-	addMountain(1640, 320, 150, 120, slate)
+	addColossalMountain(S(1720), S(-260), 210, 195, rock, true)
+	addColossalMountain(S(1710), S(-820), 200, 180, slate, true)
+	addColossalMountain(S(1720), S(560), 195, 175, sandstone, false)
+	addMountain(S(1560), S(80), 155, 128, slate)
+	addMountain(S(1550), S(-560), 150, 124, rock)
+	addMountain(S(1640), S(320), 150, 120, slate)
 	-- Grand Massif Alpin du Nord
-	addColossalMountain(60, -1720, 215, 205, slate, true)
-	addColossalMountain(-560, -1710, 195, 180, rock, true)
-	addColossalMountain(680, -1710, 200, 185, rock, true)
-	addMountain(-240, -1650, 155, 132, rock)
-	addMountain(360, -1620, 155, 134, rock)
-	addMountain(-880, -1680, 150, 122, slate)
+	addColossalMountain(S(60), S(-1720), 215, 205, slate, true)
+	addColossalMountain(S(-560), S(-1710), 195, 180, rock, true)
+	addColossalMountain(S(680), S(-1710), 200, 185, rock, true)
+	addMountain(S(-240), S(-1650), 155, 132, rock)
+	addMountain(S(360), S(-1620), 155, 134, rock)
+	addMountain(S(-880), S(-1680), 150, 122, slate)
 	-- Grand Massif du Sud
-	addColossalMountain(-60, 1720, 210, 198, slate, true)
-	addColossalMountain(840, 1710, 205, 188, sandstone, false)
-	addColossalMountain(-740, 1710, 195, 178, slate, true)
-	addMountain(-380, 1640, 150, 126, rock)
-	addMountain(520, 1620, 155, 130, rock)
+	addColossalMountain(S(-60), S(1720), 210, 198, slate, true)
+	addColossalMountain(S(840), S(1710), 205, 188, sandstone, false)
+	addColossalMountain(S(-740), S(1710), 195, 178, slate, true)
+	addMountain(S(-380), S(1640), 150, 126, rock)
+	addMountain(S(520), S(1620), 155, 130, rock)
 	-- Grand Massif du Nord-Ouest (derrière la Souche, loin du passage Showcase)
-	addColossalMountain(-1710, -1680, 210, 196, rock, true)
-	addMountain(-1340, -1690, 150, 126, slate)
-	addMountain(-1710, -1280, 150, 124, rock)
+	addColossalMountain(S(-1710), S(-1680), 210, 196, rock, true)
+	addMountain(S(-1340), S(-1690), 150, 126, slate)
+	addMountain(S(-1710), S(-1280), 150, 124, rock)
 	-- Grands Massifs Sud-Ouest & Sud-Est (encadrent la Prairie et les Rochers Arides)
-	addColossalMountain(-1710, 1680, 210, 194, rock, true)
-	addMountain(-1700, 1260, 150, 124, slate)
-	addMountain(-1320, 1690, 150, 128, rock)
-	addColossalMountain(1700, 1680, 215, 202, sandstone, false)
-	addMountain(1340, 1690, 155, 132, sandstone)
-	addMountain(1700, 1280, 155, 130, rock)
+	addColossalMountain(S(-1710), S(1680), 210, 194, rock, true)
+	addMountain(S(-1700), S(1260), 150, 124, slate)
+	addMountain(S(-1320), S(1690), 150, 128, rock)
+	addColossalMountain(S(1700), S(1680), 215, 202, sandstone, false)
+	addMountain(S(1340), S(1690), 155, 132, sandstone)
+	addMountain(S(1700), S(1280), 155, 130, rock)
 
 	-- Monts intérieurs géants (entre les quadrants, loin des bassins et du Chêne)
-	addColossalMountain(-1580, 120, 175, 150, rock, true)
-	addColossalMountain(920, -1580, 175, 148, slate, true)
+	addColossalMountain(S(-1580), S(120), 175, 150, rock, true)
+	addColossalMountain(S(920), S(-1580), 175, 148, slate, true)
 
 	-- 7) Cuvettes et vallons encaissés (les flaques de pluie et l'humidité s'y concentrent).
-	addDip(-280, 560, 85, 8)
-	addDip(760, -280, 85, 8)
-	addDip(-720, -1420, 75, 7)
-	addDip(220, 340, 75, 7)
-	addDip(-840, -180, 80, 8)
-	addDip(420, 820, 80, 8)
-	addDip(-620, 880, 90, 9)
-	addDip(180, -540, 85, 8)
-	addDip(-1180, 260, 85, 8)
-	addDip(1120, -720, 80, 7)
-	addDip(-240, -1180, 85, 8)
-	addDip(840, 1140, 90, 9)
+	addDip(S(-280), S(560), 85, 8)
+	addDip(S(760), S(-280), 85, 8)
+	addDip(S(-720), S(-1420), 75, 7)
+	addDip(S(220), S(340), 75, 7)
+	addDip(S(-840), S(-180), 80, 8)
+	addDip(S(420), S(820), 80, 8)
+	addDip(S(-620), S(880), 90, 9)
+	addDip(S(180), S(-540), 85, 8)
+	addDip(S(-1180), S(260), 85, 8)
+	addDip(S(1120), S(-720), 80, 7)
+	addDip(S(-240), S(-1180), 85, 8)
+	addDip(S(840), S(1140), 90, 9)
 end
 
 -- ============================================================
@@ -756,7 +879,7 @@ local function generateRockyCorner(root: Folder)
 		buildCairn(folder, site)
 	end
 
-	for i = 1, 48 do
+	for i = 1, scaledCount(48) do
 		local x, z = randomInDisc(ROCKY_CORNER, 0, WorldLayout.ROCKS_RADIUS)
 		if nearFixedSite(x, z, 16) then
 			continue
@@ -776,7 +899,7 @@ local function generateRockyCorner(root: Folder)
 
 	-- Cactus / plantes grasses géantes : colonnes escaladables et perchoirs dans les Rochers Arides.
 	local cactusColor = Color3.fromRGB(72, 130, 62)
-	for _ = 1, 14 do
+	for _ = 1, scaledCount(14) do
 		local x, z = randomInDisc(ROCKY_CORNER, 30, WorldLayout.ROCKS_RADIUS * 0.95)
 		if nearFixedSite(x, z, 18) then
 			continue
@@ -1045,7 +1168,6 @@ local function generatePond(root: Folder)
 		warn(string.format("WorldGenerationService: niveau d'eau mesuré (%.1f) != valeur analytique (%.1f)", measuredTop, WATER_TOP))
 	end
 	workspace:SetAttribute("PondWaterLevel", WATER_TOP)
-	workspace:SetAttribute("PondFrozen", false) -- informatif seulement ; SurvivalService gère "PondFrozenNow"
 
 	-- Zones de submersion : boîtes NON tournées couvrant exactement l'eau (test XZ partout).
 	for _, basin in ipairs(basins) do
@@ -1243,6 +1365,20 @@ end
 -- "Le Grand Chêne"
 -- ============================================================
 
+-- Arbre géant + StreamingEnabled : Persistent (silhouette toujours visible de loin) tant qu'il reste
+-- léger, sinon Atomic (le modèle arrive entier ou pas du tout, jamais un tronc sans branches).
+local PERSISTENT_PART_BUDGET = 400
+local function applyTreeStreamingMode(model: Model): number
+	local parts = 0
+	for _, descendant in ipairs(model:GetDescendants()) do
+		if descendant:IsA("BasePart") then
+			parts += 1
+		end
+	end
+	model.ModelStreamingMode = if parts <= PERSISTENT_PART_BUDGET then Enum.ModelStreamingMode.Persistent else Enum.ModelStreamingMode.Atomic
+	return parts
+end
+
 local function generateGrandChene(root: Folder)
 	local model = Instance.new("Model")
 	model.Name = "GrandChene"
@@ -1418,6 +1554,7 @@ local function generateGrandChene(root: Folder)
 	newPart(model, "ChambreEcorce_Mur", Vector3.new(14, 10, 1), CFrame.new(chamberX, TREE_POSITION.Y + 5, TREE_POSITION.Z - 7.5), Enum.Material.Wood, barkColor)
 	newPart(model, "ChambreEcorce_Mur", Vector3.new(14, 10, 1), CFrame.new(chamberX, TREE_POSITION.Y + 5, TREE_POSITION.Z + 7.5), Enum.Material.Wood, barkColor)
 	blockBox(chamberX - 8, chamberX + 9, TREE_POSITION.Z - 9, TREE_POSITION.Z + 9)
+	applyTreeStreamingMode(model)
 end
 
 -- ============================================================
@@ -1476,7 +1613,7 @@ local function generatePrairieFleurie(root: Folder)
 	local radius = WorldLayout.PRAIRIE_RADIUS
 	local foodFolder = getFoodFolder(root)
 
-	for _ = 1, 420 do
+	for _ = 1, scaledCount(420) do
 		local x, z = randomInDisc(PRAIRIE_CENTER, 0, radius)
 		local groundY = groundHeightAt(x, z)
 		local height = rng:NextInteger(20, 48)
@@ -1503,7 +1640,7 @@ local function generatePrairieFleurie(root: Folder)
 		Color3.fromRGB(255, 130, 195),
 	}
 	-- Immense tapis de 260 fleurs style block + nectar/pollen.
-	for i = 1, 260 do
+	for i = 1, scaledCount(260) do
 		local x, z = randomInDisc(PRAIRIE_CENTER, 0, radius)
 		local groundY = groundHeightAt(x, z)
 		local stemHeight = rng:NextInteger(16, 36)
@@ -1516,7 +1653,7 @@ local function generatePrairieFleurie(root: Folder)
 	end
 
 	-- 24 Tournesols géants style BLOCK escaladables.
-	for i = 1, 24 do
+	for i = 1, scaledCount(24) do
 		local x, z = randomInDisc(PRAIRIE_CENTER, 20, radius * 0.92)
 		local groundY = groundHeightAt(x, z)
 		local stemHeight = rng:NextInteger(42, 64)
@@ -1536,7 +1673,7 @@ local function generatePrairieFleurie(root: Folder)
 	end
 
 	-- Trèfles : tige courte + 3 folioles plates (plateformes basses), posés sur le relief.
-	for _ = 1, 36 do
+	for _ = 1, scaledCount(36) do
 		local x, z = randomInDisc(PRAIRIE_CENTER, 0, radius)
 		local stemHeight = rng:NextInteger(6, 11)
 		local base = Vector3.new(x, groundHeightAt(x, z), z)
@@ -1554,7 +1691,7 @@ local function generatePrairieFleurie(root: Folder)
 	end
 
 	-- Pissenlits géants (sphères d'akènes cotonneux en hauteur + graines) et épis de Lavande sur les collines.
-	for i = 1, 22 do
+	for i = 1, scaledCount(22) do
 		local x, z = randomInDisc(PRAIRIE_CENTER, 15, radius * 0.95)
 		local groundY = groundHeightAt(x, z)
 		local stemH = rng:NextInteger(28, 48)
@@ -1572,7 +1709,7 @@ local function generatePrairieFleurie(root: Folder)
 		breathe()
 	end
 
-	for i = 1, 28 do
+	for i = 1, scaledCount(28) do
 		local x, z = randomInDisc(PRAIRIE_CENTER, 10, radius * 0.95)
 		local groundY = groundHeightAt(x, z)
 		local stemH = rng:NextInteger(18, 32)
@@ -1590,7 +1727,7 @@ local function generatePrairieFleurie(root: Folder)
 	end
 
 	-- Champignons : pied + chapeau large. Un sur trois abrite (pied tagué Shelter), un sur deux nourrit.
-	for i = 1, 26 do
+	for i = 1, scaledCount(26) do
 		local x, z = randomInDisc(PRAIRIE_CENTER, 0, radius)
 		local stemHeight = rng:NextInteger(8, 16)
 		local capDiameter = rng:NextInteger(12, 20)
@@ -1783,48 +1920,76 @@ local function buildMountainCave(folder: Instance, center: Vector3, yawDeg: numb
 	blockCircle(center.X, center.Z, 16)
 end
 
+-- Cercle de champignons géants (pied tagué Shelter + nourriture) : "sizeScale" agrandit tout,
+-- anneau compris (clairière du Chêne : 1 ; arbres colossaux : grand en Automne, petit ailleurs).
+local function buildMushroomCluster(folder: Instance, foodFolder: Folder, center: Vector3, count: number, sizeScale: number)
+	for i = 1, count do
+		local angle = (i / count) * math.pi * 2
+		local r = (if i % 2 == 0 then 32 else 58) * sizeScale
+		local sx = center.X + math.cos(angle) * r
+		local sz = center.Z + math.sin(angle) * r
+		if isFree(sx, sz, 10 * sizeScale) then
+			local sy = groundHeightAt(sx, sz)
+			local h = rng:NextInteger(18, 36) * sizeScale
+			local cap = rng:NextInteger(18, 30) * sizeScale
+			local capColor = if i % 3 == 0
+				then Color3.fromRGB(195, 65, 50)
+				elseif i % 3 == 1 then Color3.fromRGB(145, 110, 185)
+				else Color3.fromRGB(70, 175, 165)
+			local stem = newCylinder(folder, "ChampignonGeantPied", Vector3.new(sx, sy - 1.5, sz), h + 1.5, 5 * sizeScale, Enum.Material.SmoothPlastic, Color3.fromRGB(235, 228, 212))
+			newCylinder(folder, "ChampignonGeantChapeau", Vector3.new(sx, sy + h, sz), 3 * sizeScale, cap, Enum.Material.SmoothPlastic, capColor)
+			newCylinder(folder, "ChampignonGeantChapeau", Vector3.new(sx, sy + h + 3 * sizeScale, sz), 2.2 * sizeScale, cap * 0.62, Enum.Material.SmoothPlastic, capColor)
+			tagShelter(stem)
+			spawnFoodNode(foodFolder, Vector3.new(sx + 4 * sizeScale, sy + 1.2, sz), "Champignon", Color3.fromRGB(220, 200, 170))
+		end
+	end
+end
+
 local function generateLandmarks(root: Folder)
 	local folder = Instance.new("Folder")
 	folder.Name = "Decor"
 	folder.Parent = root
 
-	local trenchWidth = 24 + WorldLayout.STREAM_BANK_WIDTH * 2
+	local trenchWidth = S(24) + WorldLayout.STREAM_BANK_WIDTH * 2
 	local foodFolder = getFoodFolder(root)
 
 	-- Grandes bûches creuses : abris intermédiaires entre les biomes et sur les collines.
-	buildHollowLog(folder, Vector3.new(-460, GROUND_TOP_Y, 90), Vector3.new(math.cos(math.rad(15)), 0, math.sin(math.rad(15))), 120)
-	buildHollowLog(folder, Vector3.new(-520, GROUND_TOP_Y, -380), Vector3.new(math.cos(math.rad(-35)), 0, math.sin(math.rad(-35))), 100)
-	buildHollowLog(folder, Vector3.new(520, GROUND_TOP_Y, 380), Vector3.new(math.cos(math.rad(50)), 0, math.sin(math.rad(50))), 100)
-	buildHollowLog(folder, Vector3.new(180, GROUND_TOP_Y, -820), Vector3.new(math.cos(math.rad(-20)), 0, math.sin(math.rad(-20))), 110)
-	buildHollowLog(folder, Vector3.new(-1020, GROUND_TOP_Y, 540), Vector3.new(math.cos(math.rad(40)), 0, math.sin(math.rad(40))), 105)
-	buildHollowLog(folder, Vector3.new(960, GROUND_TOP_Y, -540), Vector3.new(math.cos(math.rad(75)), 0, math.sin(math.rad(75))), 96)
+	buildHollowLog(folder, Vector3.new(S(-460), GROUND_TOP_Y, S(90)), Vector3.new(math.cos(math.rad(15)), 0, math.sin(math.rad(15))), 120)
+	buildHollowLog(folder, Vector3.new(S(-520), GROUND_TOP_Y, S(-380)), Vector3.new(math.cos(math.rad(-35)), 0, math.sin(math.rad(-35))), 100)
+	buildHollowLog(folder, Vector3.new(S(520), GROUND_TOP_Y, S(380)), Vector3.new(math.cos(math.rad(50)), 0, math.sin(math.rad(50))), 100)
+	buildHollowLog(folder, Vector3.new(S(180), GROUND_TOP_Y, S(-820)), Vector3.new(math.cos(math.rad(-20)), 0, math.sin(math.rad(-20))), 110)
+	buildHollowLog(folder, Vector3.new(S(-1020), GROUND_TOP_Y, S(540)), Vector3.new(math.cos(math.rad(40)), 0, math.sin(math.rad(40))), 105)
+	buildHollowLog(folder, Vector3.new(S(960), GROUND_TOP_Y, S(-540)), Vector3.new(math.cos(math.rad(75)), 0, math.sin(math.rad(75))), 96)
 
 	-- Grottes / arches rocheuses (abris stratégiques aux pieds des montagnes, sur les buttes et plaines).
-	buildMountainCave(folder, Vector3.new(60, GROUND_TOP_Y, -1400), 0)
-	buildMountainCave(folder, Vector3.new(1340, GROUND_TOP_Y, 60), 90)
-	buildMountainCave(folder, Vector3.new(-60, GROUND_TOP_Y, 1400), 180)
-	buildMountainCave(folder, Vector3.new(-1420, GROUND_TOP_Y, -720), -65)
-	buildMountainCave(folder, Vector3.new(880, GROUND_TOP_Y, -1420), 25)
-	buildMountainCave(folder, Vector3.new(-920, GROUND_TOP_Y, 1460), 145)
-	buildMountainCave(folder, Vector3.new(1420, GROUND_TOP_Y, 820), 110)
+	buildMountainCave(folder, Vector3.new(S(60), GROUND_TOP_Y, S(-1400)), 0)
+	buildMountainCave(folder, Vector3.new(S(1340), GROUND_TOP_Y, S(60)), 90)
+	buildMountainCave(folder, Vector3.new(S(-60), GROUND_TOP_Y, S(1400)), 180)
+	buildMountainCave(folder, Vector3.new(S(-1420), GROUND_TOP_Y, S(-720)), -65)
+	buildMountainCave(folder, Vector3.new(S(880), GROUND_TOP_Y, S(-1420)), 25)
+	buildMountainCave(folder, Vector3.new(S(-920), GROUND_TOP_Y, S(1460)), 145)
+	buildMountainCave(folder, Vector3.new(S(1420), GROUND_TOP_Y, S(820)), 110)
 
 	-- Aiguilles & Pics Rocheux/Enneigés Colossaux au sommet des plus grandes montagnes :
 	-- prolongent les massifs jusqu'à 270–315 studs au-dessus de la plaine (plus haut que le Grand Chêne),
 	-- avec corniches en spirale escaladables et grotte de cristal au pied de l'aiguille.
 	local colossalPeaks = {
-		{ X = 1720, Z = -260, ExtraH = 105, Snow = true, Color = Color3.fromRGB(102, 106, 114), Mat = Enum.Material.Rock },
-		{ X = 60, Z = -1720, ExtraH = 110, Snow = true, Color = Color3.fromRGB(92, 98, 110), Mat = Enum.Material.Slate },
-		{ X = -560, Z = -1710, ExtraH = 92, Snow = true, Color = Color3.fromRGB(104, 108, 116), Mat = Enum.Material.Rock },
-		{ X = 680, Z = -1710, ExtraH = 96, Snow = true, Color = Color3.fromRGB(98, 104, 112), Mat = Enum.Material.Rock },
-		{ X = -60, Z = 1720, ExtraH = 104, Snow = true, Color = Color3.fromRGB(96, 100, 108), Mat = Enum.Material.Slate },
-		{ X = -1710, Z = -1680, ExtraH = 100, Snow = true, Color = Color3.fromRGB(100, 102, 110), Mat = Enum.Material.Rock },
-		{ X = -1710, Z = 1680, ExtraH = 98, Snow = true, Color = Color3.fromRGB(102, 106, 112), Mat = Enum.Material.Rock },
-		{ X = 1700, Z = 1680, ExtraH = 106, Snow = false, Color = Color3.fromRGB(194, 146, 98), Mat = Enum.Material.Sandstone },
-		{ X = 840, Z = 1710, ExtraH = 92, Snow = false, Color = Color3.fromRGB(186, 138, 92), Mat = Enum.Material.Sandstone },
-		{ X = -1580, Z = 120, ExtraH = 88, Snow = true, Color = Color3.fromRGB(98, 104, 112), Mat = Enum.Material.Slate },
+		{ X = S(1720), Z = S(-260), ExtraH = 105, Snow = true, Color = Color3.fromRGB(102, 106, 114), Mat = Enum.Material.Rock },
+		{ X = S(60), Z = S(-1720), ExtraH = 110, Snow = true, Color = Color3.fromRGB(92, 98, 110), Mat = Enum.Material.Slate },
+		{ X = S(-560), Z = S(-1710), ExtraH = 92, Snow = true, Color = Color3.fromRGB(104, 108, 116), Mat = Enum.Material.Rock },
+		{ X = S(680), Z = S(-1710), ExtraH = 96, Snow = true, Color = Color3.fromRGB(98, 104, 112), Mat = Enum.Material.Rock },
+		{ X = S(-60), Z = S(1720), ExtraH = 104, Snow = true, Color = Color3.fromRGB(96, 100, 108), Mat = Enum.Material.Slate },
+		{ X = S(-1710), Z = S(-1680), ExtraH = 100, Snow = true, Color = Color3.fromRGB(100, 102, 110), Mat = Enum.Material.Rock },
+		{ X = S(-1710), Z = S(1680), ExtraH = 98, Snow = true, Color = Color3.fromRGB(102, 106, 112), Mat = Enum.Material.Rock },
+		{ X = S(1700), Z = S(1680), ExtraH = 106, Snow = false, Color = Color3.fromRGB(194, 146, 98), Mat = Enum.Material.Sandstone },
+		{ X = S(840), Z = S(1710), ExtraH = 92, Snow = false, Color = Color3.fromRGB(186, 138, 92), Mat = Enum.Material.Sandstone },
+		{ X = S(-1580), Z = S(120), ExtraH = 88, Snow = true, Color = Color3.fromRGB(98, 104, 112), Mat = Enum.Material.Slate },
 	}
 	for _, peak in ipairs(colossalPeaks) do
 		local baseY = groundHeightAt(peak.X, peak.Z)
+		if baseY < GROUND_TOP_Y + 40 then
+			continue -- massif retiré (site réservé) : pas d'aiguille posée sur la plaine
+		end
 		local totalH = peak.ExtraH
 		-- 4 étages rocheux décroissants + névé/neige au sommet de chaque étage
 		local tiers = {
@@ -1880,31 +2045,11 @@ local function generateLandmarks(root: Folder)
 	end
 
 	-- Clairière des Champignons Géants (Sud-Ouest du Chêne) : plateformes d'escalade à étages + abris.
-	local shroomGlade = Vector3.new(-440, GROUND_TOP_Y, 240)
-	for i = 1, 14 do
-		local angle = (i / 14) * math.pi * 2
-		local r = if i % 2 == 0 then 32 else 58
-		local sx = shroomGlade.X + math.cos(angle) * r
-		local sz = shroomGlade.Z + math.sin(angle) * r
-		if isFree(sx, sz, 10) then
-			local sy = groundHeightAt(sx, sz)
-			local h = rng:NextInteger(18, 36)
-			local cap = rng:NextInteger(18, 30)
-			local capColor = if i % 3 == 0
-				then Color3.fromRGB(195, 65, 50)
-				elseif i % 3 == 1 then Color3.fromRGB(145, 110, 185)
-				else Color3.fromRGB(70, 175, 165)
-			local stem = newCylinder(folder, "ChampignonGeantPied", Vector3.new(sx, sy - 1.5, sz), h + 1.5, 5, Enum.Material.SmoothPlastic, Color3.fromRGB(235, 228, 212))
-			newCylinder(folder, "ChampignonGeantChapeau", Vector3.new(sx, sy + h, sz), 3, cap, Enum.Material.SmoothPlastic, capColor)
-			newCylinder(folder, "ChampignonGeantChapeau", Vector3.new(sx, sy + h + 3, sz), 2.2, cap * 0.62, Enum.Material.SmoothPlastic, capColor)
-			tagShelter(stem)
-			spawnFoodNode(foodFolder, Vector3.new(sx + 4, sy + 1.2, sz), "Champignon", Color3.fromRGB(220, 200, 170))
-		end
-	end
+	buildMushroomCluster(folder, foodFolder, Vector3.new(S(-440), GROUND_TOP_Y, S(240)), 14, 1)
 
 	-- Micro-biome 1 : Bambouseraie Géante (vallon Est / Nord-Est vers (820, -480))
 	-- Tiges segmentées escaladables, anneaux-paliers, feuillage en sommet et jeunes pousses comestibles.
-	local bambooCenter = Vector3.new(820, GROUND_TOP_Y, -480)
+	local bambooCenter = Vector3.new(S(820), GROUND_TOP_Y, S(-480))
 	for i = 1, 32 do
 		local spot = pickSpot(bambooCenter, 8, 175, 7)
 		if spot then
@@ -1931,7 +2076,7 @@ local function generateLandmarks(root: Folder)
 	end
 
 	-- Micro-biome 2 : Tourbière & Marais Bioluminescent (Ouest, entre la Souche et le Bassin de l'Ouest)
-	local bogCenter = Vector3.new(-1080, GROUND_TOP_Y, -340)
+	local bogCenter = Vector3.new(S(-1080), GROUND_TOP_Y, S(-340))
 	for i = 1, 18 do
 		local spot = pickSpot(bogCenter, 10, 190, 9)
 		if spot then
@@ -1960,7 +2105,7 @@ local function generateLandmarks(root: Folder)
 
 	-- Micro-biome 3 : Cercle de Mégalithes Moussus (au sommet de la butte en terrasses (-340, -420))
 	do
-		local hengeCenter = Vector3.new(-340, GROUND_TOP_Y, -420)
+		local hengeCenter = Vector3.new(S(-340), GROUND_TOP_Y, S(-420))
 		local hengeRadius = 38
 		local stoneCount = 6
 		for i = 1, stoneCount do
@@ -2019,16 +2164,16 @@ local function generateLandmarks(root: Folder)
 	-- Ponts de bois mort en travers des ruisseaux et rivières (hors des rampes, au milieu des tronçons).
 	-- x, z = centre du pont ; alongZ = le tronc est couché le long de Z (tronçon orienté X).
 	local bridges = {
-		{ X = 740, Z = -1200, AlongZ = true },
-		{ X = 632, Z = -1050, AlongZ = false },
-		{ X = 510, Z = -692, AlongZ = true },
-		{ X = 212, Z = -360, AlongZ = false },
-		{ X = -40, Z = -232, AlongZ = true },
+		{ X = S(740), Z = S(-1200), AlongZ = true },
+		{ X = S(632), Z = S(-1050), AlongZ = false },
+		{ X = S(510), Z = S(-692), AlongZ = true },
+		{ X = S(212), Z = S(-360), AlongZ = false },
+		{ X = S(-40), Z = S(-232), AlongZ = true },
 		-- Ruisseau de la Prairie & Rivière de l'Est
-		{ X = -450, Z = 760, AlongZ = true },
-		{ X = -392, Z = 640, AlongZ = false },
-		{ X = 1320, Z = -420, AlongZ = false },
-		{ X = 1200, Z = -760, AlongZ = false },
+		{ X = S(-450), Z = S(760), AlongZ = true },
+		{ X = S(-392), Z = S(640), AlongZ = false },
+		{ X = S(1320), Z = S(-420), AlongZ = false },
+		{ X = S(1200), Z = S(-760), AlongZ = false },
 	}
 	for _, bridge in ipairs(bridges) do
 		newPart(
@@ -2048,7 +2193,9 @@ local function generateLandmarks(root: Folder)
 			-- Jamais à cheval sur une colline ou une cuvette (on réécrirait leur surface).
 			if groundHeightAt(x - half, z - half) == GROUND_TOP_Y and groundHeightAt(x + half, z + half) == GROUND_TOP_Y
 				and groundHeightAt(x - half, z + half) == GROUND_TOP_Y and groundHeightAt(x + half, z - half) == GROUND_TOP_Y then
-				fillBox(x - half, x + half, GROUND_TOP_Y - 4, GROUND_TOP_Y, z - half, z + half, Enum.Material.LeafyGrass)
+				-- Litière décomposée en Boue : matériau neutre (aucune couleur de zone) au pied du Chêne,
+				-- à la jonction des 4 saisons.
+				fillBox(x - half, x + half, GROUND_TOP_Y - 4, GROUND_TOP_Y, z - half, z + half, Enum.Material.Mud)
 			end
 		end
 	end
@@ -2069,7 +2216,7 @@ local function generateLandmarks(root: Folder)
 	end
 
 	-- Champs de galets : un semis serré autour de quelques points fixes.
-	for _, field in ipairs({ Vector3.new(130, 0, 330), Vector3.new(-330, 0, -60), Vector3.new(380, 0, -250), Vector3.new(-80, 0, -420) }) do
+	for _, field in ipairs({ Vector3.new(S(130), 0, S(330)), Vector3.new(S(-330), 0, S(-60)), Vector3.new(S(380), 0, S(-250)), Vector3.new(S(-80), 0, S(-420)) }) do
 		for _ = 1, 14 do
 			local spot = pickSpot(field, 0, 24, 2)
 			if spot then
@@ -2101,7 +2248,7 @@ local function generateLandmarks(root: Folder)
 
 	-- Cailloux et gros blocs épars sur toute la carte.
 	local mapCenter = Vector3.new(0, GROUND_TOP_Y, 0)
-	for i = 1, 60 do
+	for i = 1, scaledCount(60) do
 		local spot = pickSpot(mapCenter, 60, MAP_HALF - 20, 6)
 		if spot then
 			local size = if i % 8 == 0 then rng:NextInteger(14, 22) else rng:NextInteger(3, 9)
@@ -2116,7 +2263,7 @@ local function generateLandmarks(root: Folder)
 
 	-- Touffes d'herbe basses : purement visuelles (ni collision ni raycast, donc aucune surface
 	-- fantôme pour WallClimbController), hors des Rochers et de la boue de la Souche.
-	for _ = 1, 170 do
+	for _ = 1, scaledCount(170) do
 		local spot = pickSpot(mapCenter, 40, MAP_HALF - 20, 2)
 		if spot
 			and (spot - ROCKY_CORNER).Magnitude > WorldLayout.ROCKS_RADIUS * 0.8
@@ -2280,11 +2427,24 @@ local function generateSecondaryTrees(root: Folder)
 	folder.Parent = root
 	local foodFolder = getFoodFolder(root)
 
+	-- Essences adaptées à chaque zone de saison : un style de forêt qui ne convient pas à la zone
+	-- de l'arbre y est remplacé (Hiver : conifères persistants, les feuillus y restent nus).
+	local zoneStyles: { [string]: { string } } = {
+		Printemps = { "Cerisier", "Bouleau", "Saule" },
+		Ete = { "PinParasol", "Chene" },
+		Automne = { "Erable", "Chene", "Bouleau", "Geant", "Saule" },
+		Hiver = { "Sapin", "PinParasol", "Sapin", "Bouleau" },
+	}
+
 	local function plantForest(center: Vector3, minR: number, maxR: number, count: number, styles: { string }, minScale: number, maxScale: number)
 		for i = 1, count do
 			local spot = pickSpot(center, minR, maxR, 18)
 			if spot and (spot - ROCKY_CORNER).Magnitude > WorldLayout.ROCKS_RADIUS * 0.95 then
+				local fitting = zoneStyles[SeasonZones.At(spot)]
 				local style = styles[(i - 1) % #styles + 1]
+				if not table.find(fitting, style) then
+					style = fitting[(i - 1) % #fitting + 1]
+				end
 				buildBlockTree(folder, foodFolder, spot, style, rng:NextNumber(minScale, maxScale))
 			end
 			breathe()
@@ -2292,35 +2452,35 @@ local function generateSecondaryTrees(root: Folder)
 	end
 
 	-- 1) Immense Forêt du Nord & du Centre (entre le Chêne, la Souche et la Mare)
-	plantForest(Vector3.new(0, GROUND_TOP_Y, -680), 40, 520, 52, { "Chene", "Geant", "Bouleau", "Cerisier", "Erable" }, 0.9, 1.35)
+	plantForest(Vector3.new(0, GROUND_TOP_Y, S(-680)), S(40), S(520), scaledCount(52), { "Chene", "Geant", "Bouleau", "Cerisier", "Erable" }, 0.9, 1.35)
 	-- 2) Grande Forêt de l'Ouest (entre la Souche, le Bassin Ouest et la Clairière aux Champignons)
-	plantForest(Vector3.new(-820, GROUND_TOP_Y, 40), 40, 480, 46, { "Chene", "Bouleau", "Geant", "Erable", "Saule" }, 0.85, 1.3)
+	plantForest(Vector3.new(S(-820), GROUND_TOP_Y, S(40)), S(40), S(480), scaledCount(46), { "Chene", "Bouleau", "Geant", "Erable", "Saule" }, 0.85, 1.3)
 	-- 3) Forêt de l'Est & des Plaines centrales (entre le Chêne, le Bassin Cascade et les Rochers)
-	plantForest(Vector3.new(680, GROUND_TOP_Y, 120), 40, 460, 42, { "Chene", "Cerisier", "Bouleau", "Geant", "Erable" }, 0.85, 1.25)
+	plantForest(Vector3.new(S(680), GROUND_TOP_Y, S(120)), S(40), S(460), scaledCount(42), { "Chene", "Cerisier", "Bouleau", "Geant", "Erable" }, 0.85, 1.25)
 	-- 4) Saulaies au bord des eaux (Mare, Étang de la Prairie, Bassin de l'Ouest, Ruisseaux)
-	plantForest(WorldLayout.PRAIRIE_POND_CENTER, 95, 220, 12, { "Saule", "Bouleau", "Cerisier" }, 0.9, 1.25)
-	plantForest(WorldLayout.WEST_POND_CENTER, 90, 230, 14, { "Saule", "Bouleau" }, 0.9, 1.3)
-	plantForest(WorldLayout.WATERFALL_POOL_CENTER, 90, 210, 10, { "Saule", "Erable", "Sapin" }, 0.9, 1.25)
+	plantForest(WorldLayout.PRAIRIE_POND_CENTER, S(95), S(220), scaledCount(12), { "Saule", "Bouleau", "Cerisier" }, 0.9, 1.25)
+	plantForest(WorldLayout.WEST_POND_CENTER, S(90), S(230), scaledCount(14), { "Saule", "Bouleau" }, 0.9, 1.3)
+	plantForest(WorldLayout.WATERFALL_POOL_CENTER, S(90), S(210), scaledCount(10), { "Saule", "Erable", "Sapin" }, 0.9, 1.25)
 	-- 5) Pinède & Bosquet Méditerranéen du Sud (autour de l'Oasis du Sud et de la Crête Sud)
-	plantForest(WorldLayout.SOUTH_OASIS_CENTER, 105, 340, 24, { "PinParasol", "PinParasol", "Chene", "Erable" }, 0.9, 1.35)
-	plantForest(Vector3.new(-320, GROUND_TOP_Y, 1240), 30, 320, 22, { "PinParasol", "Cerisier", "Bouleau", "Erable" }, 0.85, 1.25)
+	plantForest(WorldLayout.SOUTH_OASIS_CENTER, S(105), S(340), scaledCount(24), { "PinParasol", "PinParasol", "Chene", "Erable" }, 0.9, 1.35)
+	plantForest(Vector3.new(S(-320), GROUND_TOP_Y, S(1240)), S(30), S(320), scaledCount(22), { "PinParasol", "Cerisier", "Bouleau", "Erable" }, 0.85, 1.25)
 	-- 6) Bosquet d'Érables et de Cerisiers sur les collines du Nord-Est
-	plantForest(Vector3.new(720, GROUND_TOP_Y, -780), 30, 340, 22, { "Erable", "Cerisier", "Bouleau", "Geant" }, 0.9, 1.3)
+	plantForest(Vector3.new(S(720), GROUND_TOP_Y, S(-780)), S(30), S(340), scaledCount(22), { "Erable", "Cerisier", "Bouleau", "Geant" }, 0.9, 1.3)
 	-- 7) Forêt de Conifères sur les hauteurs et piémonts des massifs Nord, Est, Sud et Ouest
 	local mountainZones = {
-		Vector3.new(60, GROUND_TOP_Y, -1380),
-		Vector3.new(-260, GROUND_TOP_Y, -1400),
-		Vector3.new(380, GROUND_TOP_Y, -1360),
-		Vector3.new(1340, GROUND_TOP_Y, 60),
-		Vector3.new(1320, GROUND_TOP_Y, -540),
-		Vector3.new(-60, GROUND_TOP_Y, 1380),
-		Vector3.new(-380, GROUND_TOP_Y, 1400),
-		Vector3.new(540, GROUND_TOP_Y, 1360),
-		Vector3.new(-1420, GROUND_TOP_Y, -820),
-		Vector3.new(-1440, GROUND_TOP_Y, 520),
+		Vector3.new(S(60), GROUND_TOP_Y, S(-1380)),
+		Vector3.new(S(-260), GROUND_TOP_Y, S(-1400)),
+		Vector3.new(S(380), GROUND_TOP_Y, S(-1360)),
+		Vector3.new(S(1340), GROUND_TOP_Y, S(60)),
+		Vector3.new(S(1320), GROUND_TOP_Y, S(-540)),
+		Vector3.new(S(-60), GROUND_TOP_Y, S(1380)),
+		Vector3.new(S(-380), GROUND_TOP_Y, S(1400)),
+		Vector3.new(S(540), GROUND_TOP_Y, S(1360)),
+		Vector3.new(S(-1420), GROUND_TOP_Y, S(-820)),
+		Vector3.new(S(-1440), GROUND_TOP_Y, S(520)),
 	}
 	for _, zoneCenter in ipairs(mountainZones) do
-		plantForest(zoneCenter, 15, 200, 6, { "Sapin", "Sapin", "Bouleau" }, 0.95, 1.45)
+		plantForest(zoneCenter, S(15), S(200), scaledCount(6), { "Sapin", "Sapin", "Bouleau" }, 0.95, 1.45)
 	end
 end
 
@@ -2357,28 +2517,51 @@ local function generateWildFlora(root: Folder)
 		Color3.fromRGB(255, 145, 70),
 	}
 
-	-- 260 Fleurs sauvages style BLOCK disséminées sur les collines, forêts, clairières et bords d'eau.
-	for i = 1, 260 do
+	-- Fleurs sauvages style BLOCK disséminées sur les collines, forêts, clairières et bords d'eau
+	-- (260 pour une carte de 4000), selon la zone : aucune en Hiver (fougère ou caillou à la place),
+	-- moitié moins en Été, un bouquet de deux au Printemps.
+	for i = 1, scaledCount(260) do
 		local spot = pickSpot(mapCenter, 45, MAP_HALF - 40, 4)
 		if spot
 			and (spot - ROCKY_CORNER).Magnitude > WorldLayout.ROCKS_RADIUS * 0.85
 			and (spot - STUMP_CENTER).Magnitude > 100
 			and (spot - PRAIRIE_CENTER).Magnitude > WorldLayout.PRAIRIE_RADIUS * 0.9
 		then
-			local stemH = rng:NextInteger(14, 28)
-			local pColor = wildColors[rng:NextInteger(1, #wildColors)]
-			buildBlockFlower(folder, foodFolder, spot, stemH, pColor, rng:NextNumber(0.8, 1.25), i % 8 == 0, "Nectar")
+			local zone = SeasonZones.At(spot)
+			if zone == "Hiver" then
+				if i % 2 == 0 then
+					buildGiantFern(folder, spot, rng:NextNumber(0.8, 1.2))
+				else
+					local size = rng:NextInteger(3, 8)
+					newPart(
+						folder, "Caillou", Vector3.new(size, size, size), CFrame.new(spot + Vector3.new(0, size * 0.2, 0)),
+						Enum.Material.Slate, Color3.fromRGB(118, 120, 126), { Shape = Enum.PartType.Ball }
+					)
+				end
+			elseif zone ~= "Ete" or i % 2 == 0 then
+				local stemH = rng:NextInteger(14, 28)
+				local pColor = wildColors[rng:NextInteger(1, #wildColors)]
+				buildBlockFlower(folder, foodFolder, spot, stemH, pColor, rng:NextNumber(0.8, 1.25), i % 8 == 0, "Nectar")
+				local companion = if zone == "Printemps" then pickSpot(spot, 6, 14, 4) else nil
+				if companion then
+					buildBlockFlower(folder, foodFolder, companion, rng:NextInteger(12, 22), wildColors[rng:NextInteger(1, #wildColors)], rng:NextNumber(0.7, 1), i % 6 == 0, "Pollen")
+				end
+			end
 		end
 		breathe()
 	end
 
 	-- 85 Buissons & Ronces à Baies Sauvages style BLOCK escaladables (abris bas + fruits en forêt et sur les collines).
-	for i = 1, 85 do
+	-- Été : un buisson sur deux, sec (paille) et non recoloré par SeasonVisualService.
+	for i = 1, scaledCount(85) do
 		local spot = pickSpot(mapCenter, 55, MAP_HALF - 40, 8)
-		if spot and (spot - ROCKY_CORNER).Magnitude > WorldLayout.ROCKS_RADIUS * 0.9 then
+		local dry = spot ~= nil and SeasonZones.At(spot) == "Ete"
+		if spot and (spot - ROCKY_CORNER).Magnitude > WorldLayout.ROCKS_RADIUS * 0.9 and (not dry or i % 2 == 0) then
 			local w = rng:NextNumber(9, 16)
 			local h = rng:NextNumber(7, 12)
-			local bushColor = Color3.fromRGB(52 + rng:NextInteger(0, 26), 116 + rng:NextInteger(0, 34), 45)
+			local bushColor = if dry
+				then Color3.fromRGB(150 + rng:NextInteger(0, 24), 138 + rng:NextInteger(0, 20), 70)
+				else Color3.fromRGB(52 + rng:NextInteger(0, 26), 116 + rng:NextInteger(0, 34), 45)
 			local bush = newPart(
 				folder, "Buisson", Vector3.new(w, h, w),
 				CFrame.new(spot + Vector3.new(0, h * 0.42, 0)),
@@ -2389,7 +2572,9 @@ local function generateWildFlora(root: Folder)
 				CFrame.new(spot + Vector3.new(0, h * 0.95, 0)),
 				Enum.Material.Grass, bushColor
 			)
-			CollectionService:AddTag(bush, "SeasonalLeaf")
+			if not dry then
+				CollectionService:AddTag(bush, "SeasonalLeaf")
+			end
 			if i % 3 == 0 then
 				tagShelter(bush)
 			end
@@ -2407,8 +2592,8 @@ local function generateWildFlora(root: Folder)
 		breathe()
 	end
 
-	-- 75 Fougères géantes sur les flancs des collines et dans les sous-bois humides.
-	for i = 1, 75 do
+	-- Fougères géantes sur les flancs des collines et dans les sous-bois humides (75 pour 4000).
+	for i = 1, scaledCount(75) do
 		local spot = pickSpot(mapCenter, 50, MAP_HALF - 60, 7)
 		if spot and (spot - ROCKY_CORNER).Magnitude > WorldLayout.ROCKS_RADIUS then
 			buildGiantFern(folder, spot, rng:NextNumber(0.85, 1.35))
@@ -2417,6 +2602,307 @@ local function generateWildFlora(root: Folder)
 			end
 		end
 		breathe()
+	end
+end
+
+-- ============================================================
+-- Arbres colossaux (un par zone de saison) & Ruines
+-- ============================================================
+
+-- Couleur des nœuds de nourriture semés par zone (arbres colossaux, ruines, semis de zone).
+local FOOD_COLORS: { [string]: Color3 } = {
+	Nectar = Color3.fromRGB(240, 190, 40),
+	Pollen = Color3.fromRGB(250, 220, 80),
+	Feuille = Color3.fromRGB(90, 180, 70),
+	Graine = Color3.fromRGB(200, 170, 110),
+	Miette = Color3.fromRGB(210, 180, 140),
+	Fruit = Color3.fromRGB(220, 60, 50),
+	Champignon = Color3.fromRGB(220, 200, 170),
+	Seve = Color3.fromRGB(150, 100, 40),
+}
+
+-- Arbre colossal à 4 niveaux (sol, racines, tronc, canopée), entièrement escaladable : toutes
+-- les pièces de structure sont Anchored + CanCollide (WallClimbController grimpe sur toute surface
+-- solide). Aucune pièce ne s'appelle "Branche..." et le modèle ne s'appelle pas "GrandChene" :
+-- AnimalService.getBranchTips ne lit que les branches du Grand Chêne. Renvoie son nombre de parts.
+local function buildColossalTree(root: Folder, season: SeasonConfig.SeasonName, base: Vector3): number
+	local model = Instance.new("Model")
+	model.Name = "ArbreColossal_" .. season
+	model.Parent = root
+	local foodFolder = getFoodFolder(root)
+	local look = SeasonConfig.Seasons[season].Look
+	local winter = season == "Hiver"
+
+	local foot = Vector3.new(base.X, groundHeightAt(base.X, base.Z), base.Z)
+	local nest = base + WorldLayout.COLOSSAL_NEST_OFFSET
+	-- Clairière du nid PNJ réservée AVANT tout semis (champignons, feuilles géantes).
+	blockCircle(nest.X, nest.Z, 40)
+
+	local barkColor = if winter then Color3.fromRGB(92, 84, 76) else Color3.fromRGB(82, 60, 42)
+	local darkBark = Color3.fromRGB(56, 42, 30)
+	local snowColor = Color3.fromRGB(240, 246, 255)
+	local radius = rng:NextInteger(22, 26)
+	local height = rng:NextInteger(240, 300)
+
+	-- Fine couche de neige sur le dessus d'une pièce (branches, corniches) : Hiver seulement.
+	local function snowCap(part: BasePart)
+		newPart(
+			model, "Neige", Vector3.new(part.Size.X * 0.9, 0.6, part.Size.Z * 0.95),
+			part.CFrame * CFrame.new(0, part.Size.Y / 2 + 0.3, 0), Enum.Material.Snow, snowColor
+		).CastShadow = false
+	end
+
+	-- Feuillage : solide et escaladable, tag "SeasonalLeaf" (recoloré selon sa zone par SeasonVisualService).
+	local function tagLeaf(part: BasePart)
+		CollectionService:AddTag(part, "SeasonalLeaf")
+		if season == "Printemps" then
+			part:SetAttribute("SpringColor", "Blossom")
+		end
+	end
+
+	-- 1) Tronc : cylindre massif + empattement et contreforts (pied évasé, escaladable).
+	local trunk = newCylinder(model, "Tronc", foot - Vector3.new(0, 4, 0), height + 4, radius * 2, Enum.Material.Wood, barkColor)
+	model.PrimaryPart = trunk
+	newCylinder(model, "TroncBase", foot - Vector3.new(0, 2, 0), 18, radius * 2 + 18, Enum.Material.Wood, barkColor)
+	for i = 1, 6 do
+		-- Décalés de 30° : aucun contrefort devant le noeud creux (-X) ni vers la clairière (+X).
+		local angle = (i / 6) * math.pi * 2 + math.pi / 6
+		local outward = Vector3.new(math.cos(angle), 0, math.sin(angle))
+		linkPart(model, foot + outward * (radius - 4) + Vector3.new(0, 44, 0), foot + outward * (radius + 24) + Vector3.new(0, -2, 0), 10, "Contrefort", Enum.Material.Wood, darkBark)
+	end
+
+	-- 2) Racines en arche (dessus plat : ce sont des blocs) ; deux d'entre elles sont des ponts
+	--    au tablier horizontal au-dessus d'une ravine creusée dans le sol.
+	local rootCount = rng:NextInteger(6, 8)
+	local bridgeIndex = math.floor(rootCount / 2) + 1
+	for i = 1, rootCount do
+		local angle = (i / rootCount) * math.pi * 2 + rng:NextNumber(-0.12, 0.12)
+		local outward = Vector3.new(math.cos(angle), 0, math.sin(angle))
+		local start = foot + outward * (radius - 3) + Vector3.new(0, 30, 0)
+		if i == 1 or i == bridgeIndex then
+			local deckStart = foot + outward * (radius + 20) + Vector3.new(0, 24, 0)
+			local deckEnd = foot + outward * 82 + Vector3.new(0, 24, 0)
+			local tip = foot + outward * 110 + Vector3.new(0, -3, 0)
+			linkPart(model, start, deckStart, 8, "Racine", Enum.Material.Wood, darkBark)
+			linkPart(model, deckStart, deckEnd, 8, "RacinePont", Enum.Material.Wood, darkBark)
+			linkPart(model, deckEnd, tip, 7, "Racine", Enum.Material.Wood, darkBark)
+			local gap = foot + outward * 63
+			addDip(gap.X, gap.Z, 16, 6) -- cuvette douce sous le pont : on en ressort à pied
+		else
+			local apex = foot + outward * (radius + 26) + Vector3.new(0, 24 + rng:NextInteger(0, 6), 0)
+			local tip = foot + outward * rng:NextInteger(70, 100) + Vector3.new(0, -3, 0)
+			linkPart(model, start, apex, 8, "Racine", Enum.Material.Wood, darkBark)
+			linkPart(model, apex, tip, 7, "Racine", Enum.Material.Wood, darkBark)
+		end
+		breathe()
+	end
+
+	-- 3) Corniches d'écorce en spirale, une tous les ~18 studs : paliers jusqu'à la canopée.
+	local ledgeIndex = 0
+	for ledgeY = 18, height - 12, 18 do
+		ledgeIndex += 1
+		local angle = ledgeIndex * 2.4 -- angle d'or : jamais deux corniches superposées
+		local outward = Vector3.new(math.cos(angle), 0, math.sin(angle))
+		local position = foot + outward * (radius + 3.5) + Vector3.new(0, ledgeY, 0)
+		local ledge = newPart(model, "Corniche", Vector3.new(16, 2, 9), CFrame.lookAt(position, position + outward), Enum.Material.Wood, darkBark)
+		if winter then
+			snowCap(ledge)
+		end
+		if ledgeIndex % 4 == 0 then
+			spawnFoodNode(foodFolder, position + outward * 2 + Vector3.new(0, 2.2, 0), "Seve", FOOD_COLORS.Seve)
+		end
+		breathe()
+	end
+
+	-- 4) Ramure : 3 étages de branches praticables (rameau latéral + feuillage au bout).
+	local tiers = {
+		{ Ratio = 0.55, Count = 4, MinLength = 95, MaxLength = 110, Thickness = 9 },
+		{ Ratio = 0.72, Count = 5, MinLength = 75, MaxLength = 92, Thickness = 8 },
+		{ Ratio = 0.88, Count = 4, MinLength = 60, MaxLength = 72, Thickness = 7 },
+	}
+	local branchIndex = 0
+	for tierIndex, tier in ipairs(tiers) do
+		for b = 1, tier.Count do
+			branchIndex += 1
+			local angle = (b / tier.Count) * math.pi * 2 + tierIndex * 0.6 + rng:NextNumber(-0.15, 0.15)
+			local outward = Vector3.new(math.cos(angle), 0, math.sin(angle))
+			local length = rng:NextInteger(tier.MinLength, tier.MaxLength)
+			local startPoint = foot + outward * (radius - 2) + Vector3.new(0, height * tier.Ratio, 0)
+			local endPoint = startPoint + outward * (length * 0.95) + Vector3.new(0, length * 0.22, 0)
+			local limb = linkPart(model, startPoint, endPoint, tier.Thickness, "Ramure", Enum.Material.Wood, barkColor)
+			local side = Vector3.new(-outward.Z, 0, outward.X) * (if branchIndex % 2 == 0 then 1 else -1)
+			local twigStart = startPoint:Lerp(endPoint, 0.55)
+			local twigEnd = twigStart + (outward * 0.5 + side * 0.8).Unit * (length * 0.4) + Vector3.new(0, length * 0.12, 0)
+			local twig = linkPart(model, twigStart, twigEnd, 4, "Rameau", Enum.Material.Wood, barkColor)
+
+			if winter then
+				-- Hiver : ramure nue sous la neige.
+				snowCap(limb)
+				snowCap(twig)
+			else
+				if tierIndex == #tiers then
+					-- Canopée : plateformes de feuillage aplaties et praticables au bout des plus hautes branches.
+					tagLeaf(newCylinder(model, "Canopee", endPoint - Vector3.new(0, 1.5, 0), 5, rng:NextInteger(40, 50), Enum.Material.Grass, look.Leaves))
+				else
+					local leafSize = rng:NextInteger(26, 34)
+					tagLeaf(newPart(
+						model, "FeuillageColossal", Vector3.one * leafSize,
+						CFrame.new(endPoint + outward * (leafSize * 0.45) + Vector3.new(0, leafSize * 0.2, 0)),
+						Enum.Material.Grass, look.Leaves, { Shape = Enum.PartType.Ball }
+					))
+					if season == "Ete" then
+						-- Été : feuillage dense (deuxième masse sous la branche).
+						local extra = rng:NextInteger(20, 26)
+						tagLeaf(newPart(
+							model, "FeuillageColossal", Vector3.one * extra,
+							CFrame.new(startPoint:Lerp(endPoint, 0.75) - Vector3.new(0, extra * 0.3, 0)),
+							Enum.Material.Grass, look.Leaves, { Shape = Enum.PartType.Ball }
+						))
+					end
+				end
+				local twigLeaf = rng:NextInteger(16, 22)
+				tagLeaf(newPart(
+					model, "FeuillageColossal", Vector3.one * twigLeaf,
+					CFrame.new(twigEnd + Vector3.new(0, twigLeaf * 0.3, 0)),
+					Enum.Material.Grass, look.Leaves, { Shape = Enum.PartType.Ball }
+				))
+			end
+
+			-- Nourriture au milieu de la branche, une sur deux (récompense de l'escalade).
+			if branchIndex % 2 == 0 then
+				local food: FoodData.FoodTypeId = if season == "Printemps"
+					then (if branchIndex % 4 == 0 then "Pollen" else "Nectar")
+					elseif winter then "Seve"
+					else "Fruit"
+				spawnFoodNode(foodFolder, startPoint:Lerp(endPoint, 0.5) + Vector3.new(0, tier.Thickness / 2 + 1, 0), food, FOOD_COLORS[food])
+			end
+			breathe()
+		end
+	end
+
+	-- Sommet : couronne de feuillage plate (ou neige sur le tronc nu en Hiver).
+	if winter then
+		newCylinder(model, "Neige", foot + Vector3.new(0, height, 0), 1, radius * 2, Enum.Material.Snow, snowColor)
+	else
+		tagLeaf(newCylinder(model, "CanopeeSommet", foot + Vector3.new(0, height - 2, 0), 6, radius * 2 + 36, Enum.Material.Grass, look.Leaves))
+	end
+
+	-- 5) Noeud creux au pied du tronc (côté -X) : abri tagué Shelter, dos au tronc.
+	do
+		local outward = Vector3.new(-1, 0, 0)
+		local floorPosition = foot + outward * (radius + 5) + Vector3.new(0, 0.6, 0)
+		newPart(model, "NoeudCreux_Sol", Vector3.new(16, 1.2, 12), CFrame.lookAt(floorPosition, floorPosition + outward), Enum.Material.Wood, darkBark)
+		local roofPosition = foot + outward * (radius + 4) + Vector3.new(0, 13, 0)
+		local roof = newPart(model, "NoeudCreux_Toit", Vector3.new(18, 1.6, 12), CFrame.lookAt(roofPosition, roofPosition + outward), Enum.Material.Wood, barkColor)
+		if winter then
+			snowCap(roof)
+		end
+		local holePosition = foot + outward * (radius + 0.2) + Vector3.new(0, 6.5, 0)
+		newPart(
+			model, "NoeudCreux_Fond", Vector3.new(0.6, 12, 12),
+			CFrame.lookAt(holePosition, holePosition + outward) * CFrame.Angles(0, math.rad(90), 0),
+			Enum.Material.SmoothPlastic, Color3.fromRGB(14, 10, 8), { Shape = Enum.PartType.Cylinder, CanCollide = false }
+		)
+		shelterMarker(model, "NoeudCreux", floorPosition + Vector3.new(0, 1, 0))
+	end
+
+	-- 6) Sol : feuilles géantes tombées (plates, praticables) de la couleur de la zone, hors clairière du nid.
+	for _ = 1, 10 do
+		local angle = rng:NextNumber() * math.pi * 2
+		local distance = rng:NextNumber(radius + 30, WorldLayout.COLOSSAL_TREE_CLEAR_RADIUS - 15)
+		local x, z = foot.X + math.cos(angle) * distance, foot.Z + math.sin(angle) * distance
+		local dxN, dzN = x - nest.X, z - nest.Z
+		if dxN * dxN + dzN * dzN > 55 * 55 then
+			newPart(
+				model, "FeuilleGeante", Vector3.new(rng:NextNumber(10, 16), 0.8, rng:NextNumber(16, 26)),
+				CFrame.new(x, groundHeightAt(x, z) + 0.5, z) * CFrame.Angles(0, rng:NextNumber() * math.pi * 2, math.rad(rng:NextInteger(-4, 4))),
+				Enum.Material.Grass, look.Leaves
+			).CastShadow = false
+		end
+	end
+
+	-- 7) Cercle de champignons géants côté -Z, hors de portée des racines : grand en Automne.
+	--    Hors du modèle : sa boîte englobante (chute des fruits, SeasonVisualService) reste l'arbre.
+	local mushroomFolder = Instance.new("Folder")
+	mushroomFolder.Name = "ChampignonsColossaux_" .. season
+	mushroomFolder.Parent = root
+	local mushroomScale = if season == "Automne" then 1.4 else 0.5
+	local clusterCenter = foot - Vector3.new(0, 0, radius + 100 + 58 * mushroomScale)
+	buildMushroomCluster(mushroomFolder, foodFolder, clusterCenter, if season == "Automne" then 10 else 6, mushroomScale)
+	blockCircle(clusterCenter.X, clusterCenter.Z, 58 * mushroomScale + 12)
+
+	-- Rien d'autre ne pousse sous l'arbre (forêts, flore, cailloux).
+	blockCircle(foot.X, foot.Z, WorldLayout.COLOSSAL_TREE_CLEAR_RADIUS)
+	return applyTreeStreamingMode(model)
+end
+
+-- Ruines (une par zone de saison) : piliers brisés, une arche, blocs tombés, un surplomb-abri.
+local RUIN_FOOD: { [string]: { FoodData.FoodTypeId } } = {
+	Printemps = { "Nectar", "Pollen", "Nectar" },
+	Ete = { "Fruit", "Graine", "Graine" },
+	Automne = { "Fruit", "Miette", "Champignon" },
+	Hiver = { "Seve", "Graine" },
+}
+
+local function generateRuins(root: Folder)
+	local foodFolder = getFoodFolder(root)
+	local stoneColors = { Color3.fromRGB(128, 124, 116), Color3.fromRGB(104, 106, 112) }
+	local snowColor = Color3.fromRGB(240, 246, 255)
+	for _, season in ipairs(SeasonConfig.Order) do
+		local center = WorldLayout.RUINS[season]
+		local winter = season == "Hiver"
+		local folder = Instance.new("Folder")
+		folder.Name = "Ruines_" .. season
+		folder.Parent = root
+		local groundY = groundHeightAt(center.X, center.Z)
+		local frame = CFrame.new(center.X, groundY, center.Z) * CFrame.Angles(0, rng:NextNumber() * math.pi * 2, 0)
+
+		-- Bloc de pierre (pavé ou ardoise) ; chapeau de neige en Hiver.
+		local function stone(name: string, size: Vector3, cf: CFrame)
+			local material = if rng:NextNumber() < 0.5 then Enum.Material.Cobblestone else Enum.Material.Slate
+			newPart(folder, name, size, cf, material, stoneColors[rng:NextInteger(1, #stoneColors)])
+			if winter then
+				newPart(folder, "Neige", Vector3.new(size.X + 0.4, 0.8, size.Z + 0.4), cf * CFrame.new(0, size.Y / 2 + 0.4, 0), Enum.Material.Snow, snowColor).CastShadow = false
+			end
+		end
+
+		-- Dallage éclaté
+		for _ = 1, 6 do
+			local x, z = randomInDisc(center, 0, 22)
+			stone("RuineDalle", Vector3.new(rng:NextInteger(8, 14), 1, rng:NextInteger(8, 14)), CFrame.new(x, groundY + 0.3, z) * CFrame.Angles(0, rng:NextNumber() * math.pi, math.rad(rng:NextInteger(-3, 3))))
+		end
+		-- Cercle de piliers brisés (hauteurs inégales), ouvert côté arche (-Z local, i = 6)
+		for i = 1, 8 do
+			if i ~= 6 then
+				local angle = i * math.pi / 4
+				local h = rng:NextInteger(6, 22)
+				stone("RuinePilier", Vector3.new(5, h, 5), frame * CFrame.new(math.cos(angle) * 30, h / 2 - 0.5, math.sin(angle) * 30) * CFrame.Angles(math.rad(rng:NextInteger(-6, 6)), 0, math.rad(rng:NextInteger(-6, 6))))
+			end
+		end
+		-- Arche encore debout (on passe dessous, le linteau est un perchoir)
+		stone("RuineArche", Vector3.new(5, 24, 5), frame * CFrame.new(-9, 11.5, -34))
+		stone("RuineArche", Vector3.new(5, 24, 5), frame * CFrame.new(9, 11.5, -34))
+		stone("RuineArcheLinteau", Vector3.new(24, 4, 6), frame * CFrame.new(0, 25.5, -34))
+		-- Pans de murs bas, tangents au cercle
+		for i = 1, 4 do
+			local angle = i * math.pi / 2 + math.pi / 4
+			stone("RuineMur", Vector3.new(14, rng:NextInteger(3, 7), 3), frame * CFrame.new(math.cos(angle) * 40, 1.5, math.sin(angle) * 40) * CFrame.Angles(0, -angle + math.pi / 2, 0))
+		end
+		-- Blocs tombés autour
+		for _ = 1, 8 do
+			local x, z = randomInDisc(center, 34, 50)
+			local size = rng:NextInteger(4, 8)
+			stone("RuineBloc", Vector3.new(size, size * 0.8, size * 1.3), CFrame.new(x, groundHeightAt(x, z) + size * 0.3, z) * CFrame.Angles(math.rad(rng:NextInteger(-20, 20)), rng:NextNumber() * math.pi, math.rad(rng:NextInteger(-20, 20))))
+		end
+		breathe()
+		-- Surplomb-abri (marqueur tagué Shelter par buildOverhang), à l'opposé de l'arche.
+		buildOverhang(folder, (frame * CFrame.new(0, 0, 18)).Position)
+		-- Réserves de la zone, posées sur le dallage
+		for _, food in ipairs(RUIN_FOOD[season]) do
+			local x, z = randomInDisc(center, 4, 16)
+			spawnFoodNode(foodFolder, Vector3.new(x, groundY + 2, z), food, FOOD_COLORS[food])
+		end
+		blockCircle(center.X, center.Z, 50)
 	end
 end
 
@@ -2455,30 +2941,46 @@ local function generateFoodNodes(root: Folder)
 
 	-- Prairie : feuilles/nectar/graines/miettes.
 	local prairieRadius = WorldLayout.PRAIRIE_RADIUS
-	scatter(PRAIRIE_CENTER, 0, prairieRadius, 40, "Feuille", leafColor, 1)
-	scatter(PRAIRIE_CENTER, 0, prairieRadius, 30, "Nectar", nectarColor, 1)
-	scatter(PRAIRIE_CENTER, 0, prairieRadius, 20, "Graine", seedColor, 1)
-	scatter(PRAIRIE_CENTER, 0, prairieRadius, 12, "Miette", crumbColor, 1)
+	scatter(PRAIRIE_CENTER, 0, prairieRadius, scaledCount(40), "Feuille", leafColor, 1)
+	scatter(PRAIRIE_CENTER, 0, prairieRadius, scaledCount(30), "Nectar", nectarColor, 1)
+	scatter(PRAIRIE_CENTER, 0, prairieRadius, scaledCount(20), "Graine", seedColor, 1)
+	scatter(PRAIRIE_CENTER, 0, prairieRadius, scaledCount(12), "Miette", crumbColor, 1)
 	-- Chêne : pollen/sève/fruits tombés, hors du tronc (zone interdite) jusque sous la canopée.
 	local oakRadius = WorldLayout.OAK_RADIUS
-	scatter(TREE_POSITION, TRUNK_RADIUS + 10, oakRadius, 18, "Pollen", Color3.fromRGB(250, 220, 80), 2)
-	scatter(TREE_POSITION, TRUNK_RADIUS + 10, oakRadius * 0.6, 14, "Seve", Color3.fromRGB(150, 100, 40), 3)
-	scatter(TREE_POSITION, TRUNK_RADIUS + 10, oakRadius, 24, "Fruit", fruitColor, 2)
+	scatter(TREE_POSITION, TRUNK_RADIUS + 10, oakRadius, scaledCount(18), "Pollen", Color3.fromRGB(250, 220, 80), 2)
+	scatter(TREE_POSITION, TRUNK_RADIUS + 10, oakRadius * 0.6, scaledCount(14), "Seve", Color3.fromRGB(150, 100, 40), 3)
+	scatter(TREE_POSITION, TRUNK_RADIUS + 10, oakRadius, scaledCount(24), "Fruit", fruitColor, 2)
 	-- Souche : bois mort, hors de la souche et des embouchures de tunnel (zones interdites).
 	scatter(STUMP_CENTER, STUMP_DIAMETER / 2 + 8, 130, 36, "Bois", Color3.fromRGB(120, 90, 60), 1)
 	scatter(STUMP_CENTER, STUMP_DIAMETER / 2 + 8, 110, 8, "Champignon", Color3.fromRGB(220, 200, 170), 1)
 	-- Rochers : graines et miettes portées par le vent.
 	local rocksRadius = WorldLayout.ROCKS_RADIUS
-	scatter(ROCKY_CORNER, 0, rocksRadius, 14, "Graine", seedColor, 1)
-	scatter(ROCKY_CORNER, 0, rocksRadius, 10, "Miette", crumbColor, 1)
-	-- Abords de la mare : végétation de berge (la zone d'eau elle-même est interdite).
-	scatter(POND_CENTER, WorldLayout.POND_RADIUS, WorldLayout.POND_RADIUS + 70, 16, "Feuille", leafColor, 1)
-	-- Entre les biomes : de quoi grignoter en voyage, sur toute la carte.
-	local mapCenter = Vector3.new(0, GROUND_TOP_Y, 0)
-	scatter(mapCenter, 140, MAP_HALF - 30, 16, "Graine", seedColor, 1)
-	scatter(mapCenter, 140, MAP_HALF - 30, 14, "Miette", crumbColor, 1)
-	scatter(mapCenter, 140, MAP_HALF - 30, 14, "Feuille", leafColor, 1)
-	scatter(mapCenter, 140, MAP_HALF - 30, 8, "Fruit", fruitColor, 2)
+	scatter(ROCKY_CORNER, 0, rocksRadius, scaledCount(14), "Graine", seedColor, 1)
+	scatter(ROCKY_CORNER, 0, rocksRadius, scaledCount(10), "Miette", crumbColor, 1)
+	-- Abords de la mare (zone Hiver : graines plutôt que feuilles ; l'eau elle-même est interdite).
+	scatter(POND_CENTER, WorldLayout.POND_RADIUS, WorldLayout.POND_RADIUS + 70, scaledCount(16), "Graine", seedColor, 1)
+
+	-- Entre les biomes : de quoi grignoter en voyage, selon la saison de chaque zone (comptes pour
+	-- une carte de 4000). L'Hiver est deux fois plus pauvre et ne garde que sève et graines.
+	type ZoneFood = { Food: FoodData.FoodTypeId, Count: number }
+	local zoneFood: { [string]: { ZoneFood } } = {
+		Printemps = { { Food = "Nectar", Count = 14 }, { Food = "Pollen", Count = 12 }, { Food = "Feuille", Count = 8 }, { Food = "Graine", Count = 4 } },
+		Ete = { { Food = "Fruit", Count = 14 }, { Food = "Graine", Count = 12 }, { Food = "Miette", Count = 6 } },
+		Automne = { { Food = "Fruit", Count = 12 }, { Food = "Miette", Count = 12 }, { Food = "Champignon", Count = 6 } },
+		Hiver = { { Food = "Seve", Count = 8 }, { Food = "Graine", Count = 8 } },
+	}
+	for _, season in ipairs(SeasonConfig.Order) do
+		for _, entry in ipairs(zoneFood[season]) do
+			assert(FoodData.Get(entry.Food), "WorldGenerationService : type de nourriture inconnu " .. entry.Food)
+			for _ = 1, scaledCount(entry.Count) do
+				local spot = zoneSpot(season, 3)
+				if spot then
+					spawnFoodNode(folder, spot + Vector3.new(0, if entry.Food == "Fruit" then 2 else 1, 0), entry.Food, FOOD_COLORS[entry.Food])
+				end
+				breathe()
+			end
+		end
+	end
 end
 
 -- ============================================================
@@ -2735,7 +3237,7 @@ local function generateHouses(root: Folder)
 		-- 1) Grande Chaumière du Jardin (entre le Grand Chêne et la Prairie Fleurie)
 		{
 			Name = "GrandeChaumiereJardin",
-			Center = Vector3.new(-360, GROUND_TOP_Y, 620),
+			Center = Vector3.new(S(-360), GROUND_TOP_Y, S(620)),
 			YawDeg = 25,
 			Width = 54,
 			Depth = 44,
@@ -2749,7 +3251,7 @@ local function generateHouses(root: Folder)
 		-- 2) Chalet Alpin de la Cascade (contreforts de l'Est, face au massif géant)
 		{
 			Name = "ChaletAlpinEst",
-			Center = Vector3.new(1120, GROUND_TOP_Y, -140),
+			Center = Vector3.new(S(1120), GROUND_TOP_Y, S(-140)),
 			YawDeg = -110,
 			Width = 48,
 			Depth = 40,
@@ -2763,7 +3265,7 @@ local function generateHouses(root: Folder)
 		-- 3) Cabane du Pêcheur / Maison du Lac (au bord de l'Étang de la Prairie, avec ponton)
 		{
 			Name = "MaisonDuLac",
-			Center = Vector3.new(-870, GROUND_TOP_Y, 760),
+			Center = Vector3.new(S(-870), GROUND_TOP_Y, S(760)),
 			YawDeg = -90,
 			Width = 44,
 			Depth = 38,
@@ -2778,7 +3280,7 @@ local function generateHouses(root: Folder)
 		-- 4) Pavillon de l'Oasis du Sud (entre l'Oasis et les Rochers Arides)
 		{
 			Name = "PavillonOasisSud",
-			Center = Vector3.new(430, GROUND_TOP_Y, 1220),
+			Center = Vector3.new(S(430), GROUND_TOP_Y, S(1220)),
 			YawDeg = 145,
 			Width = 48,
 			Depth = 40,
@@ -2792,7 +3294,7 @@ local function generateHouses(root: Folder)
 		-- 5) Auberge Forestière du Nord (entre le Grand Chêne et la Mare)
 		{
 			Name = "AubergeForestiereNord",
-			Center = Vector3.new(150, GROUND_TOP_Y, -660),
+			Center = Vector3.new(S(150), GROUND_TOP_Y, S(-660)),
 			YawDeg = -15,
 			Width = 56,
 			Depth = 46,
@@ -2806,7 +3308,7 @@ local function generateHouses(root: Folder)
 		-- 6) Refuge des Crêtes du Nord-Ouest (entre la Souche et les montagnes)
 		{
 			Name = "RefugeCretesNordOuest",
-			Center = Vector3.new(-740, GROUND_TOP_Y, -820),
+			Center = Vector3.new(S(-740), GROUND_TOP_Y, S(-820)),
 			YawDeg = 40,
 			Width = 46,
 			Depth = 38,
@@ -2820,7 +3322,7 @@ local function generateHouses(root: Folder)
 		-- 7) Cottage Fleuri des Collines (lisière ouest de la Prairie Fleurie)
 		{
 			Name = "CottageCollinesPrairie",
-			Center = Vector3.new(-1440, GROUND_TOP_Y, 680),
+			Center = Vector3.new(S(-1440), GROUND_TOP_Y, S(680)),
 			YawDeg = 75,
 			Width = 46,
 			Depth = 38,
@@ -2868,6 +3370,7 @@ function WorldGenerationService.Start()
 		return -- déjà généré (ex : redémarrage rapide en Studio) : on ne duplique pas la carte
 	end
 
+	local t0 = os.clock()
 	local root = Instance.new("Folder")
 	root.Name = "GeneratedWorld"
 	root.Parent = workspace
@@ -2887,12 +3390,22 @@ function WorldGenerationService.Start()
 	-- sans jamais risquer de casser le contrat déjà posé ci-dessus.
 	generatePondDecor(root)
 	generatePrairieFleurie(root)
+	-- Arbres colossaux et ruines AVANT forêts et flore : leurs zones interdites (blockCircle) sont
+	-- alors respectées par tous les semis qui suivent.
+	for _, season in ipairs(SeasonConfig.Order) do
+		local parts = buildColossalTree(root, season, WorldLayout.COLOSSAL_TREES[season])
+		if parts > PERSISTENT_PART_BUDGET then
+			warn(string.format("[WorldGen] ArbreColossal_%s : %d parts (> %d), streaming Atomic", season, parts, PERSISTENT_PART_BUDGET))
+		end
+	end
+	generateRuins(root)
 	generateSecondaryTrees(root)
 	generateWildFlora(root)
 	generateLandmarks(root)
 	generateFoodNodes(root)
 
 	workspace:SetAttribute("WorldGenerated", true)
+	print(string.format("[WorldGen] %d instances, %.1f s, MAP_SCALE=%.2f", #root:GetDescendants(), os.clock() - t0, WorldLayout.MAP_SCALE))
 end
 
 return WorldGenerationService

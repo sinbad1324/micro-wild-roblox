@@ -19,8 +19,11 @@ local ACTIONS = {
 	{ Label = "🌿 Grandir +25%", Command = "Grow", Amount = 25 },
 	{ Label = "🪲 Adulte 100%", Command = "Adult", Amount = 0 },
 	{ Label = "🍖 Remplir stats", Command = "Fill", Amount = 0 },
-	{ Label = "🍂 Saison suivante", Command = "NextSeason", Amount = 0 },
+	{ Label = "⭐ Niveau +1", Command = "LevelUp", Amount = 0 },
+	{ Label = "🍂 Zone de saison suivante", Command = "NextZone", Amount = 0 },
 	{ Label = "🌧️ Pluie (Météo)", Command = "Rain", Amount = 0 },
+	{ Label = "🌩️ Événement suivant", Command = "WorldEvent", Amount = 0 },
+	{ Label = "👑 Aller au boss suivant", Command = "Boss", Amount = 0 },
 }
 
 local PANEL_SHOWN = UDim2.new(0, 84, 0.5, 0)

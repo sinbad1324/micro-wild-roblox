@@ -10,6 +10,7 @@ local Players = game:GetService("Players")
 local UiTheme = require(script.Parent.UiTheme)
 local SfxController = require(script.Parent.Parent.controllers.SfxController)
 local MasteryQuests = require(game:GetService("ReplicatedStorage").shared.MasteryQuests)
+local WorldEvents = require(game:GetService("ReplicatedStorage").shared.WorldEvents)
 
 local QuestTrackerView = {}
 
@@ -136,6 +137,36 @@ function QuestTrackerView.Mount()
 	end
 	player:GetAttributeChangedSignal("DailyStreak"):Connect(refreshHeader)
 
+	-- Événement du monde en cours (WorldEventService) : bandeau en tête du panneau, compte à rebours.
+	local eventLabel = UiTheme.Label(panel, Enum.Font.GothamBold, 12, Colors.Text)
+	eventLabel.Size = UDim2.new(1, 0, 0, 0)
+	eventLabel.AutomaticSize = Enum.AutomaticSize.Y
+	eventLabel.TextWrapped = true
+	eventLabel.RichText = true
+	eventLabel.LayoutOrder = -1
+	eventLabel.Visible = false
+	local eventToken = 0
+	local function refreshEvent()
+		eventToken += 1
+		local token = eventToken
+		local def = WorldEvents.Get(workspace:GetAttribute("WorldEvent"))
+		eventLabel.Visible = def ~= nil
+		if not def then
+			return
+		end
+		UiTheme.Pop(eventLabel, 1.25, 0.3)
+		task.spawn(function()
+			while token == eventToken do
+				local endsAt = workspace:GetAttribute("WorldEventEndsAt")
+				local left = math.max(0, math.floor((if type(endsAt) == "number" then endsAt else 0) - workspace:GetServerTimeNow()))
+				eventLabel.Text = string.format('<font color="#FFB347"><b>%s %s</b></font>  ⏳ %d:%02d\n<font size="11">%s</font>', def.Icon, def.Name, left // 60, left % 60, def.Tip)
+				task.wait(1)
+			end
+		end)
+	end
+	workspace:GetAttributeChangedSignal("WorldEvent"):Connect(refreshEvent)
+	refreshEvent()
+
 	-- Quête de maîtrise en cours (permanente, ProgressionService) sous les défis.
 	local mastery = UiTheme.Label(panel, Enum.Font.GothamBold, 12, Colors.Gold)
 	mastery.LayoutOrder = 100
@@ -167,6 +198,55 @@ function QuestTrackerView.Mount()
 		player:GetAttributeChangedSignal(attribute):Connect(refreshMastery)
 	end
 	refreshMastery()
+
+	-- Objectifs quotidiens / hebdomadaire (ProgressionService, sauvegardés) + compte à rebours.
+	local objectives = UiTheme.Label(panel, Enum.Font.GothamBold, 12, Colors.Text)
+	objectives.LayoutOrder = 200
+	objectives.Size = UDim2.new(1, 0, 0, 0)
+	objectives.AutomaticSize = Enum.AutomaticSize.Y
+	objectives.TextWrapped = true
+	objectives.RichText = true
+	local function countdown(endsAt: unknown): string
+		local left = if type(endsAt) == "number" then math.max(0, endsAt - os.time()) else 0
+		return if left >= 86400 then string.format("%d j", left // 86400) else string.format("%d h %02d", left // 3600, left % 3600 // 60)
+	end
+	local function refreshObjectives()
+		local raw = player:GetAttribute("Objectives")
+		local ok, data = pcall(function()
+			return if type(raw) == "string" then HttpService:JSONDecode(raw) else nil
+		end)
+		if not ok or type(data) ~= "table" then
+			objectives.Text = ""
+			return
+		end
+		local daily = if type(data.D) == "table" then data.D else {}
+		local done = 0
+		for _, q in ipairs(daily) do
+			done += if q.Done then 1 else 0
+		end
+		local lines = { string.format('<font color="#F5C044">📅 Aujourd\'hui %d/%d</font>  <font color="#9AAC9C">⏳ %s</font>', done, #daily, countdown(data.DayEnds)) }
+		local function line(icon: string, q: any)
+			table.insert(lines, if q.Done
+				then string.format('<font color="#9AAC9C">✅ %s</font>', tostring(q.T))
+				else string.format("%s %s (%d/%d)", icon, tostring(q.T), tonumber(q.P) or 0, tonumber(q.G) or 1))
+		end
+		for _, q in ipairs(daily) do
+			line("▫", q)
+		end
+		for _, q in ipairs(if type(data.W) == "table" then data.W else {}) do
+			table.insert(lines, string.format('<font color="#F5C044">🏆 Semaine</font>  <font color="#9AAC9C">⏳ %s</font>', countdown(data.WeekEnds)))
+			line("▫", q)
+		end
+		objectives.Text = table.concat(lines, "\n")
+	end
+	player:GetAttributeChangedSignal("Objectives"):Connect(refreshObjectives)
+	refreshObjectives()
+	task.spawn(function() -- compte à rebours (1 mise à jour par minute)
+		while true do
+			task.wait(60)
+			refreshObjectives()
+		end
+	end)
 	refresh()
 end
 

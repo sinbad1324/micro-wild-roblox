@@ -13,6 +13,9 @@
 local InsectData = require(script.Parent.InsectData)
 local MasteryQuests = require(script.Parent.MasteryQuests)
 local InsectForms = require(script.Parent.InsectForms)
+local InsectBodyPlans = require(script.Parent.InsectBodyPlans)
+local Genetics = require(script.Parent.Genetics)
+local AccountRank = require(script.Parent.AccountRank)
 
 export type XpSource = "Chasse" | "Manger" | "Travail"
 export type Bonus = { Damage: number?, Armor: number?, Speed: number?, Health: number?, Xp: number? }
@@ -131,13 +134,30 @@ function EvolutionTraits.Totals(player: Player): Totals
 			addBonus(totals, MasteryQuests.LIST[index].Bonus, 1)
 		end
 	end
+	-- Génétique de la vie en cours : mutation, forme adulte et combinaison (Genetics).
+	local mutation = InsectBodyPlans.Mutations[(player:GetAttribute("Mutation") :: string?) or ""]
+	if mutation and mutation.Bonus then
+		addBonus(totals, mutation.Bonus, 1)
+	end
+	local morph = Genetics.GetMorph(player:GetAttribute("Morph") :: string?)
+	if morph then
+		addBonus(totals, morph.Bonus, 1)
+	end
+	local combo = Genetics.GetCombo(player:GetAttribute("Combo") :: string?)
+	if combo then
+		addBonus(totals, combo.Bonus, 1)
+	end
+	-- Niveau de compte (PE cumulés, shared/AccountRank) : petit bonus d'XP permanent.
+	local points = player:GetAttribute("EvolutionPoints")
+	totals.Xp += AccountRank.XpBonus(AccountRank.Level(if type(points) == "number" then points else 0))
 	-- Rôle de l'espèce (défense) et forme homme-insecte (vie, dégâts, vitesse), voir InsectForms.
 	local transform = InsectForms.TransformBonus(player)
 	totals.Damage += transform.Damage
 	totals.Speed += transform.Speed
 	totals.Health += transform.Health
 	totals.Armor += InsectForms.StatsFor(player).Defense + transform.Armor
-	totals.Armor = math.clamp(totals.Armor, 0, 0.5)
+	-- Plancher négatif : les malus génétiques ("+X % dégâts reçus") doivent rester réels.
+	totals.Armor = math.clamp(totals.Armor, -0.25, 0.5)
 	return totals
 end
 

@@ -13,6 +13,7 @@ local TweenService = game:GetService("TweenService")
 local Remotes = require(ReplicatedStorage.shared.Remotes)
 local InsectData = require(ReplicatedStorage.shared.InsectData)
 local AbilityCatalog = require(ReplicatedStorage.shared.AbilityCatalog)
+local Difficulty = require(ReplicatedStorage.shared.Difficulty)
 local UiTheme = require(script.Parent.UiTheme)
 local CreatureViewport = require(script.Parent.CreatureViewport)
 local ClientState = require(script.Parent.Parent.state.ClientState)
@@ -553,7 +554,7 @@ function SpawnMenuView.Mount()
 	local detailBody = UiTheme.Label(detail, Enum.Font.Gotham, 11, Colors.Text)
 	detailBody.Name = "Body"
 	detailBody.Position = UDim2.fromOffset(0, 226)
-	detailBody.Size = UDim2.new(1, 0, 1, -(226 + 48))
+	detailBody.Size = UDim2.new(1, 0, 1, -(226 + 48 + 42))
 	detailBody.TextWrapped = true
 	detailBody.TextYAlignment = Enum.TextYAlignment.Top
 	detailBody.TextTruncate = Enum.TextTruncate.AtEnd
@@ -576,6 +577,51 @@ function SpawnMenuView.Mount()
 	UiTheme.Corner(confirmButton, 10)
 	local confirmStroke = UiTheme.Stroke(confirmButton, Color3.new(1, 1, 1), 1.5, 0.55)
 	UiTheme.BindButtonFX(confirmButton, 1.025, 0.95)
+
+	-- Mode de difficulté (shared/Difficulty) : au-dessus du bouton, verrouillé côté serveur pendant la vie.
+	local difficultyRow = Instance.new("Frame")
+	difficultyRow.Name = "Difficulty"
+	difficultyRow.AnchorPoint = Vector2.new(0, 1)
+	difficultyRow.Position = UDim2.new(0, 0, 1, -48)
+	difficultyRow.Size = UDim2.new(1, 0, 0, 38)
+	difficultyRow.BackgroundTransparency = 1
+	difficultyRow.Parent = detail
+	local difficultyPills = Instance.new("Frame")
+	difficultyPills.Size = UDim2.new(1, 0, 0, 20)
+	difficultyPills.BackgroundTransparency = 1
+	difficultyPills.Parent = difficultyRow
+	local difficultyLayout = Instance.new("UIListLayout")
+	difficultyLayout.FillDirection = Enum.FillDirection.Horizontal
+	difficultyLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	difficultyLayout.Padding = UDim.new(0, 3)
+	difficultyLayout.Parent = difficultyPills
+	local difficultyInfo = UiTheme.Label(difficultyRow, Enum.Font.Gotham, 10, Colors.Text)
+	difficultyInfo.Position = UDim2.fromOffset(0, 22)
+	difficultyInfo.Size = UDim2.new(1, 0, 0, 14)
+	difficultyInfo.TextTruncate = Enum.TextTruncate.AtEnd
+	difficultyInfo.TextTransparency = 0.15
+	local difficultyButtons: { [string]: TextButton } = {}
+	local function refreshDifficulty(chosen: string?)
+		local current = Difficulty.Get(chosen or player:GetAttribute("Difficulty"))
+		for id, button in pairs(difficultyButtons) do
+			setPillActive(button, id == current.Id, if id == "SurvieUltime" or id == "Extreme" then Colors.Danger else nil)
+		end
+		difficultyInfo.Text = "⚔️ " .. current.Summary
+	end
+	for index, id in ipairs(Difficulty.Order) do
+		local button = makePill(difficultyPills, Difficulty.Modes[id].Name, index)
+		button.Size = UDim2.new(0.2, -3, 1, 0)
+		button.TextSize = 10
+		difficultyButtons[id] = button
+		button.Activated:Connect(function()
+			Remotes.Get("RequestSetDifficulty"):FireServer(id)
+			refreshDifficulty(id)
+		end)
+	end
+	player:GetAttributeChangedSignal("Difficulty"):Connect(function()
+		refreshDifficulty()
+	end)
+	refreshDifficulty()
 
 	local confirmPulse = TweenService:Create(
 		confirmStroke,

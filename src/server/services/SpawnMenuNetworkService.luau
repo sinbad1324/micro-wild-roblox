@@ -107,8 +107,14 @@ local function bornInNest(player: Player, speciesId: string, nestId: number, nes
 		notify(player, welcome, "info")
 	end
 	local mother = Players:GetPlayerByUserId(nestId)
+	-- Hérédité : la mutation de la mère joueuse a bien plus de chances de réapparaître (Genetics).
+	local heritage = if mother then mother:GetAttribute("Mutation") else nil
+	player:SetAttribute("HeritageMutation", if type(heritage) == "string" then heritage else nil)
 	if mother then
 		notify(mother, player.Name .. " a éclos dans votre nid !", "info")
+	end
+	if type(heritage) == "string" then
+		notify(player, "🧬 Héritage : votre mère porte une mutation. Vous avez bien plus de chances d'en hériter à l'âge adulte !", "info")
 	end
 	-- Seuls les nids PNJ permanents ont un id stable d'un serveur/session à l'autre.
 	ProgressionService.SetNestPreference(player, if nest.Permanent and nest.IsNpc then nestId else nil, "Bebe")

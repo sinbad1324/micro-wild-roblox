@@ -24,10 +24,11 @@ export type RemoteEventName =
 	| "RequestJoinNest" -- (motherUserId: number)
 	| "RequestLeaveNest" -- ()
 	| "RequestSelectSpecies" -- (speciesId: string)
+	| "RequestSetDifficulty" -- (modeId: string) : mode de difficulté (shared/Difficulty), menu de spawn seulement
 	| "RequestSpawnAsMother" -- (speciesId: string): naître adulte à 100% et fonder sa colonie
 	| "RequestClaimNest" -- (nestId: number): devenir la Maman d'un nid PNJ sans mère (naissance adulte)
 	| "RequestFeedLarva" -- (targetUserId: number?): Maman joueuse nourrit un bébé (nil = tous) avec la réserve
-	| "AdminCommand" -- (command: "Grow" | "Adult" | "Fill" | "NextSeason", amount: number?): tests, admins seulement
+	| "AdminCommand" -- (command: "Grow" | "Adult" | "Fill" | "LevelUp" | "NextZone" | "Rain" | "WorldEvent" | "Boss", amount: number?): tests, admins seulement (NextZone = téléporte vers la zone de saison suivante)
 	-- Diffusions serveur -> client
 	| "NestListChanged" -- ({ NestSummary })
 	| "AbilityFeedback" -- (success: boolean, reason: string?)
@@ -70,6 +71,7 @@ Remotes.EventNames = {
 	"RequestJoinNest",
 	"RequestLeaveNest",
 	"RequestSelectSpecies",
+	"RequestSetDifficulty",
 	"RequestSpawnAsMother",
 	"RequestClaimNest",
 	"RequestFeedLarva",

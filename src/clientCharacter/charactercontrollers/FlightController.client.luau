@@ -26,7 +26,7 @@ local FLIGHT_SPEED_MULTIPLIER = 1.3
 local VERTICAL_SPEED_FACTOR = 0.8
 local DIVE_SPEED_FACTOR = 1.35 -- un piqué va plus vite qu'une montée
 local ACCEL_SHARPNESS = 4 -- réactivité vers la consigne (bornée par la poussée)
-local DECEL_SHARPNESS = 2 -- sans input : on plane un peu avant de s'arrêter
+local DECEL_SHARPNESS = 5 -- sans input : court plané puis arrêt (~0,6 s ; à 2 il dérivait ~1,5 s)
 local THRUST = 3.2 -- accélération max = vitesse de vol * ceci (studs/s²)
 local LATERAL_THRUST = 0.65 -- fraction de la poussée disponible en travers : virages en courbe
 local TAKEOFF_LIFT = 10 -- coup d'aile vers le haut au décollage (studs/s)
@@ -271,10 +271,7 @@ local function canFlyNow(): boolean
 	if player:GetAttribute("Stage") ~= "Adulte" then
 		return false -- le vol ne se débloque qu'à l'âge adulte (GDD), jamais en Larve/Mue
 	end
-	-- Choix de design : l'homme-insecte combat au sol (ses ailes ne portent pas le corps bipède).
-	if player:GetAttribute("Transformed") == true then
-		return false
-	end
+	-- L'homme-insecte garde ses ailes (buildHybrid) : il vole comme sa forme insecte.
 	local speciesId = (player:GetAttribute("Species") :: string) or "FourmiRousse"
 	local species = InsectData[speciesId]
 	return if species then species.CanFly else false
@@ -290,6 +287,7 @@ local function stopFlying()
 	alignOrientation.Enabled = false
 	humanoid.AutoRotate = true
 	CharacterState.IsFlying = false
+	character:SetAttribute("Flying", nil)
 	CharacterState.SetVerticalControls("Flight", false)
 	disableFlightWindFx()
 end
@@ -297,6 +295,8 @@ end
 local function startFlying()
 	isFlying = true
 	CharacterState.IsFlying = true
+	-- Lu par InsectAnimationController (pose de vol de l'homme-insecte local) ; attribut client, non répliqué.
+	character:SetAttribute("Flying", true)
 	CharacterState.SetVerticalControls("Flight", true)
 	humanoid.AutoRotate = false
 	-- On part de l'élan actuel (pas d'arrêt net en l'air), avec un petit coup d'aile vers le haut.

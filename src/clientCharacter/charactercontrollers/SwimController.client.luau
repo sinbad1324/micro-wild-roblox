@@ -45,7 +45,8 @@ local BREACH_DEPTH = 1 -- Saut maintenu à moins de cette profondeur = on jailli
 local BREACH_GRACE = 0.4 -- pas de recapture juste après le jaillissement (sinon collé à la berge)
 local GLIDE_SPEED_FACTOR = 1.15
 local GLIDE_ACCEL_SHARPNESS = 2.5
-local GLIDE_DECEL_SHARPNESS = 1.2 -- glisse sur l'eau avant de s'arrêter
+local GLIDE_DECEL_SHARPNESS = 3 -- courte glisse sur l'eau puis arrêt (~1 s ; à 1,2 il glissait ~2,5 s)
+local RELEASE_DRAG = 4 -- 1/s ajouté sous l'eau quand on lâche les touches : arrêt en ~0,4 s au lieu de ~1 s
 
 -- Un seul Attachment partagé par le VectorForce (annule la gravité en nage) et les LinearVelocity.
 local attachment = Instance.new("Attachment")
@@ -248,10 +249,13 @@ connection = RunService.RenderStepped:Connect(function(deltaTime: number)
 
 	stopWalkingOnWater()
 
-	local y = rootPart.Position.Y
+	-- Point de flottaison : le centre du root, sauf l'homme-insecte (grand torse) qui nage dès que l'eau
+	-- arrive au ventre et flotte buste hors de l'eau. Entrée, sortie, surface et plongée suivent ce point.
+	local floatLift = if player:GetAttribute("Transformed") == true then rootPart.Size.Y * 0.25 else 0
+	local y = rootPart.Position.Y - floatLift
 	-- Posé / flottant À la surface (le Humanoid garde le corps hors de l'eau) : "Bas" (Ctrl, Q...)
 	-- est déjà disponible et fait plonger, sans attendre d'être immergé.
-	local feetY = y - humanoid.HipHeight - rootPart.Size.Y * 0.5
+	local feetY = rootPart.Position.Y - humanoid.HipHeight - rootPart.Size.Y * 0.5
 	local atSurface = canSwim and isInZone and feetY < waterLevel + SURFACE_DIVE_MARGIN and os.clock() >= breachUntil
 	CharacterState.SetVerticalControls("SwimSurface", atSurface and not CharacterState.IsSwimming)
 	local diving = atSurface and CharacterState.IsDescendHeld()
@@ -329,6 +333,9 @@ connection = RunService.RenderStepped:Connect(function(deltaTime: number)
 			end
 		end
 		swimVelocity = swimVelocity:Lerp(target, 1 - math.exp(-profile.Drag * deltaTime))
+	end
+	if not hasInput then
+		swimVelocity *= math.exp(-RELEASE_DRAG * deltaTime) -- touches lâchées : on s'arrête vite (la flottabilité suit)
 	end
 
 	-- Flottabilité : les rameurs (pleins d'air) remontent, les marcheurs du fond coulent.

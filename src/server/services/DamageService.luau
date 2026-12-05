@@ -9,6 +9,7 @@
 -- module, donc Died est la seule source de vérité unique pour "ce personnage vient de mourir".
 
 local Players = game:GetService("Players")
+local Lighting = game:GetService("Lighting")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local ServerScriptService = game:GetService("ServerScriptService")
 
@@ -16,6 +17,8 @@ local InsectData = require(ReplicatedStorage.shared.InsectData)
 local EvolutionTraits = require(ReplicatedStorage.shared.EvolutionTraits)
 local AbilityCatalog = require(ReplicatedStorage.shared.AbilityCatalog)
 local Remotes = require(ReplicatedStorage.shared.Remotes)
+local Bosses = require(ReplicatedStorage.shared.Bosses)
+local Difficulty = require(ReplicatedStorage.shared.Difficulty)
 local GameConstants = require(ServerScriptService.constant.GameConstants)
 
 local DamageService = {}
@@ -87,6 +90,10 @@ function DamageService.ApplyDamage(victimCharacter: Model, rawAmount: number, so
 			return false
 		end
 
+		-- Mode de difficulté : seulement les dégâts des PNJ et du monde (pas de "tank" en PvP).
+		if not attackerPlayer then
+			amount *= Difficulty.Get(victimPlayer:GetAttribute("Difficulty")).DamageTaken
+		end
 		local stage = victimPlayer:GetAttribute("Stage")
 		if stage == "Mue" then
 			amount *= GameConstants.MOLT_DAMAGE_MULTIPLIER
@@ -109,6 +116,17 @@ function DamageService.ApplyDamage(victimCharacter: Model, rawAmount: number, so
 			and resolvedSource.IsDamageOverTime ~= true
 		then
 			return false
+		end
+		-- Boss (shared/Bosses) : dégâts x2 quand sa faiblesse est active, réduits sinon.
+		local boss = Bosses.Get(victimCharacter:GetAttribute("BossId"))
+		if boss then
+			local clock = Lighting.ClockTime
+			local weak = Bosses.IsWeak(boss, {
+				Night = clock < 6 or clock > 19,
+				FromBehind = resolvedSource.FromBehind == true,
+				WorldEvent = workspace:GetAttribute("WorldEvent") :: string?,
+			})
+			amount *= if weak then Bosses.STRONG else Bosses.RESIST
 		end
 		-- Coeur de nid (tag NestHeart) protégé dès qu'une Maman est là : coupe aussi le poison posé avant.
 		if victimCharacter:GetAttribute("Vulnerable") == false then

@@ -71,17 +71,130 @@ local K_CLAW = 8
 local K_SEGMENT = 9
 local K_WHOLE = 10
 local K_STATIC = 11 -- part sans articulation (thorax, tête...) : ne suit que la pose du corps / de la tête
+local K_FOREARM = 12 -- dérivé (jamais dans KIND_CODES) : part "Claw" portant Elbow, pliée au coude
 
 -- Corps : suit le plan des pieds posés (pente, marche) et se tasse un peu à chaque pas.
 -- Raide = petits angles plafonnés + lissage rapide (pas de ballottement).
-local BODY_TILT = 0.7 -- fraction de la pente des pieds reprise par le corps
-local BODY_MAX_TILT = 0.3 -- rad
+local BODY_TILT = 1 -- fraction de la pente des pieds reprise par le corps (pivot au sol : rien ne traverse)
+local BODY_MAX_TILT = 0.9 -- rad (~52° : les pentes que StepAssist aide à gravir)
 local BODY_STIFFNESS = 10
 -- Tête du joueur local : suit un peu la caméra (fraction de l'angle, plafonnée).
 local HEAD_FOLLOW = 0.45
 local HEAD_MAX_YAW = 0.5
 local HEAD_MAX_PITCH = 0.3
 local HEAD_RATE = 8
+-- Homme-insecte (conteneur Form = "Hybride") : 2 jambes presque tendues au repos, que l'appui par
+-- raycast des tripodes ne pose jamais. Cycle marche/course bipède procédural (fractions de la jambe, rad) :
+local BIPED_STRIDE = 0.30 -- demi-foulée en marche
+local BIPED_RUN_STRIDE = 0.46 -- demi-foulée en course (limite de portée de l'IK)
+local BIPED_LIFT = 0.18 -- levée du pied en marche
+local BIPED_RUN_LIFT = 0.40 -- course : talon vers la fesse
+local BIPED_LIFT_SKEW = 0.85 -- exposant < 1 : sommet de l'arc tôt dans l'envol (marche)...
+local BIPED_RUN_LIFT_SKEW = 0.65 -- ...encore plus tôt en course
+local BIPED_HEEL_STRIKE = 0.3 -- pointe relevée à l'attaque du talon (marche)
+local BIPED_RUN_HEEL_STRIKE = 0.08 -- course : attaque médio-pied
+local BIPED_TOE_OFF = 0.5 -- pointe baissée à la poussée (talon levé, pivot sur la pointe)
+local BIPED_FOOT_MAX_SLOPE = 0.75 -- le pied épouse la pente jusque-là
+local BIPED_SIDE_STEP = 0.45 -- pas chassés raccourcis : les pieds ne se croisent pas
+-- L'IK vise la cheville : le genou est déjà plié ~28° au repos.
+local BIPED_CROUCH = 0.03 -- genoux fléchis à l'arrêt
+local BIPED_WALK_CROUCH = 0.03 -- flexion en plus en marchant
+local BIPED_RUN_CROUCH = 0.12 -- flexion en plus en course
+local BIPED_BOB = 0.05 -- marche : point haut à mi-appui (pendule)
+local BIPED_RUN_BOB = 0.04 -- course : point bas à mi-appui, haut pendant le vol (ressort)
+local BIPED_LEAN = 0.08 -- buste penché en marche
+local BIPED_RUN_LEAN = 0.22 -- en course
+local BIPED_BRAKE_LEAN = 0.14 -- penché au démarrage, en arrière au freinage
+local BIPED_MAX_LEAN = 0.38 -- plafonds du tangage cumulé (avant / arrière)
+local BIPED_MAX_BACK_LEAN = 0.18
+local BIPED_SWAY = 0.07 -- bassin au-dessus du pied d'appui (x0.4 en course)
+local BIPED_ROLL = 0.06 -- dandinement vers le pied d'appui (x0.4 en course)
+local BIPED_HIP_YAW = 0.12 -- le bassin tourne avec la jambe qui avance...
+local BIPED_CHEST_TWIST = 1.4 -- ...le buste à contre-sens (> 1 : épaules opposées aux hanches)
+-- Course dès 4 jambes/s, complète à 12 (au clavier, 20-30 studs/s, on court toujours).
+local BIPED_RUN_FROM = 4
+local BIPED_RUN_FULL = 12
+-- Cadence plafonnée selon la vitesse (la cadence exacte serait frénétique). Au plafond, l'appui raccourcit
+-- (phase de vol) pour que le pied posé recule à la vitesse du corps : ~30 % de glissement au lieu de ~85 %.
+local BIPED_CADENCE_PER_REACH = 0.19 -- cycles/s par (vitesse / jambe)
+local BIPED_MIN_CADENCE_CAP = 2.4 -- cycles/s
+local BIPED_MAX_CADENCE = 5.0 -- cycles/s
+local BIPED_WALK_DUTY = 0.6 -- part du cycle où un pied est au sol en marche (double appui)
+local BIPED_MIN_DUTY = 0.25 -- en course : en dessous, les pieds ne semblent plus toucher le sol
+local BIPED_DEADZONE = 0.8 -- studs/s : rafale, micro-glissade sans faire un pas
+local BIPED_START_RATE = 14 -- 1/s
+local BIPED_STOP_RATE = 25 -- 1/s : arrêt net (~0,12 s)
+local BIPED_LAND_SQUASH = 0.14 -- tassement à la réception d'un saut
+local BIPED_LAND_PITCH = 0.1
+local BIPED_LAND_TIME = 0.22 -- s
+local BIPED_LAND_MIN_FALL = 8 -- studs/s de chute : en dessous, pas de tassement
+local BIPED_LAND_FULL_FALL = 50
+local BIPED_MAX_DROP = 0.4 -- pied posé sur le relief : descente / montée max
+local BIPED_MAX_RISE = 0.7
+local BIPED_GROUND_RATE = 15 -- lissage du sol sous chaque pied
+-- Vie : inclinaison dans les virages, respiration et transfert de poids à l'arrêt, retard du buste et des
+-- bras sur les hanches (sinon tout bouge d'un bloc, comme une statue).
+local BIPED_BANK = 0.0025 -- rad par (rad/s x studs/s) : penché dans les virages
+local BIPED_MAX_BANK = 0.22
+local BIPED_BREATH_RATE = 1.6 -- rad/s (~4 s par respiration)
+local BIPED_BREATH = 0.008 -- hauteur (fraction de la jambe)
+local BIPED_BREATH_PITCH = 0.035 -- rad : le buste se gonfle
+local BIPED_SHIFT_RATE = 0.45 -- rad/s : appui qui passe lentement d'une jambe à l'autre
+local BIPED_SHIFT = 0.03
+local BIPED_SHIFT_ROLL = 0.025
+local BIPED_LAG = 0.3 -- rad de phase : buste puis bras suivent les hanches
+local BIPED_LOOK = 0.2 -- rad : la tête regarde autour à l'arrêt (autres joueurs, PNJ)
+-- Vol de l'homme-insecte : le corps se couche avec la vitesse, suit la montée / le piqué et les virages ;
+-- jambes pendantes en stationnaire, traînées le long du corps à pleine vitesse.
+local BIPED_FLY_AFTER = 0.45 -- s en l'air (autres joueurs : FlightController ne tourne que chez son joueur)
+local BIPED_FLY_MAX_FALL = 30 -- studs/s : au-delà on tombe, on ne vole pas
+local BIPED_FLY_BLEND = 5 -- 1/s : entrée / sortie de la pose de vol
+local BIPED_FLY_FOLLOW = 3 -- 1/s : le corps suit la vitesse avec inertie
+local BIPED_FLY_FULL = 18 -- vitesse (jambes/s) de la pose couchée complète
+local BIPED_FLY_HOVER_LEAN = 0.18 -- rad : stationnaire, presque droit
+local BIPED_FLY_LEAN = 1.15 -- rad (~66°) : couché à pleine vitesse
+local BIPED_FLY_CLIMB = 0.45 -- rad : plus droit en montée, plus couché en piqué
+local BIPED_FLY_MAX_PITCH = 1.4
+local BIPED_FLY_ARCH = 0.2 -- rad : buste cambré en vol rapide (épaules et tête relevées)
+local BIPED_FLY_BANK = 0.004 -- rad par (rad/s x studs/s), en plus du roulis du root
+local BIPED_FLY_MAX_BANK = 0.45
+local BIPED_FLY_BOB = 0.05 -- stationnaire : le corps monte et descend avec les coups d'aile
+local BIPED_FLY_BOB_RATE = 3.4 -- rad/s
+local BIPED_FLY_DANGLE_RATE = 2.4 -- rad/s : jambes qui pédalent lentement en stationnaire
+local BIPED_HANG_FOOT = CFrame.Angles(-0.5, 0, 0) -- pointe tendue, jambe pendante (repère du root)
+local BIPED_TRAIL_FOOT = CFrame.Angles(-1.0, 0, 0) -- pointe dans l'axe de la jambe traînée (repère du corps)
+-- Bras selon FrontLimbs : balancement marche/course, port en avant en course, écart latéral,
+-- coude plié marche/course, voûte du buste ; en vol : stationnaire (balancier) puis pleine vitesse (rad).
+type ArmProfile = {
+	swing: number,
+	runSwing: number,
+	carry: number,
+	splay: number,
+	elbow: number,
+	runElbow: number,
+	hunch: number,
+	hoverX: number,
+	hoverSplay: number,
+	hoverElbow: number,
+	flyX: number,
+	flySplay: number,
+	flyElbow: number,
+}
+-- Poings : bras écartés en balancier, puis plaqués le long du corps en piqué.
+local ARMS_FISTS: ArmProfile = {
+	swing = 0.5, runSwing = 0.75, carry = 0.15, splay = 0.04, elbow = 0.3, runElbow = 1.2, hunch = 0,
+	hoverX = 0.35, hoverSplay = 0.3, hoverElbow = 0.6, flyX = -0.25, flySplay = 0.15, flyElbow = 0.1,
+}
+-- Mante : faux toujours en garde devant.
+local ARMS_MANTIS: ArmProfile = {
+	swing = 0.12, runSwing = 0.2, carry = 0.2, splay = 0, elbow = 0.1, runElbow = 0.25, hunch = 0.08,
+	hoverX = 0.5, hoverSplay = 0.05, hoverElbow = 0.3, flyX = 0.9, flySplay = 0, flyElbow = 0.3,
+}
+-- Scorpion : pinces lourdes portées devant.
+local ARMS_PINCERS: ArmProfile = {
+	swing = 0.28, runSwing = 0.38, carry = 0.1, splay = 0.12, elbow = 0.25, runElbow = 0.5, hunch = 0.04,
+	hoverX = 0.4, hoverSplay = 0.2, hoverElbow = 0.4, flyX = 0.5, flySplay = 0.1, flyElbow = 0.5,
+}
 -- Scolopendre : pliage max entre deux anneaux voisins (rad). Plus petit = corps plus raide.
 local SEGMENT_MAX_BEND = 0.28
 -- Parts non étiquetées qui appartiennent à la tête (les antennes / mâchoires le sont par leur Anim).
@@ -137,7 +250,7 @@ type IKLeg = {
 	lowerRests: { CFrame },
 	hip: Vector3, -- articulation de la hanche (repère du root, échelle actuelle)
 	knee: Vector3, -- offset hanche -> genou au repos
-	toe: Vector3, -- offset hanche -> pointe du pied au repos
+	toe: Vector3, -- offset hanche -> bout de la chaîne IK au repos (pointe du pied, ou cheville si IKAnkle)
 	pole: Vector3, -- direction de pliage du genou (perpendiculaire à hanche -> pied au repos)
 	a: number, -- longueur hanche -> genou
 	b: number, -- longueur genou -> pied
@@ -151,6 +264,12 @@ type IKLeg = {
 	planted: boolean, -- false après un vol / une nage / un vide : un pas d'atterrissage le replante
 	upperBasis: CFrame, -- inverse du repère (corde, normale du plan de patte) au repos
 	lowerBasis: CFrame,
+	ground: number, -- bipède : hauteur du sol au point de contact (repère du root, 0 = sol de repos)
+	footWelds: { Weld }, -- LegSeg "Foot" (homme-insecte) : pied pivotant à la cheville
+	footRests: { CFrame },
+	sole: Vector3, -- cheville -> pointe du pied au repos (zéro : pas de cheville, `toe` = pointe)
+	plane: number, -- bipède : sol sous le pied ramené à x = z = 0 (repère du root), lissé
+	normal: Vector3, -- bipède : normale lissée du sol sous le pied (repère du root)
 }
 
 type Record = {
@@ -183,6 +302,7 @@ type Record = {
 	bodyHeight: number,
 	bodyPitch: number,
 	bodyRoll: number,
+	pivotY: number, -- plan des pointes de pied au repos (sol, repère du root) : pivot de l'inclinaison
 	headYaw: number,
 	headPitch: number,
 	drawnBody: Vector3?, -- dernière pose écrite sur les parts fixes (nil = à réécrire)
@@ -212,6 +332,24 @@ type Record = {
 	biteAt: number,
 	scale: number,
 	manyLegs: boolean,
+	biped: boolean, -- homme-insecte : cycle bipède au lieu des tripodes
+	bipedReach: number, -- longueur moyenne d'une jambe (studs)
+	run: number, -- bipède : 0 marche .. 1 course
+	duty: number, -- bipède : part du cycle où un pied est au sol
+	stride: number, -- bipède : demi-foulée (studs)
+	moveGap: number, -- bipède : cible - move avant lissage (> 0 démarre, < 0 freine)
+	fall: number, -- bipède : vitesse de chute max du saut en cours
+	land: number, -- bipède : tassement de réception 1 -> 0
+	arms: ArmProfile,
+	elbows: { Vector3 }, -- K_FOREARM : coude depuis l'épaule (repère du root), zéro sinon
+	pelvisIndex: number, -- bipède : part "Pelvis" (suit le bassin, le reste suit le buste), 0 = aucune
+	waist: Vector3, -- bipède : milieu des hanches (pivot bassin / buste)
+	walkDir: Vector3, -- bipède : sens de marche lissé (repère du root, -Z = devant, norme <= 1)
+	canFly: boolean, -- espèce volante (InsectData.CanFly)
+	airTime: number, -- bipède : temps passé en l'air sans interruption
+	fly: number, -- bipède : 0 au sol / saut .. 1 pose de vol
+	flyDrag: number, -- bipède : vitesse de vol vers l'avant lissée (0 stationnaire .. 1 couché)
+	flyClimb: number, -- bipède : montée (> 0) / piqué (< 0) lissés
 	scorpion: boolean,
 	wingRate: number,
 	wingIdle: number,
@@ -276,6 +414,8 @@ local function clearCache(rec: Record)
 	table.clear(rec.biases)
 	table.clear(rec.heads)
 	table.clear(rec.legs)
+	table.clear(rec.elbows)
+	rec.pelvisIndex = 0
 	rec.neck = nil
 	rec.drawnBody = nil
 	table.clear(rec.segDist)
@@ -284,6 +424,8 @@ local function clearCache(rec: Record)
 	table.clear(rec.trailPos)
 	table.clear(rec.trailUp)
 	rec.segmented = false
+	rec.biped = false
+	rec.pivotY = 0
 	rec.segCount = 0
 	rec.segRoot = nil
 	rec.segMoved = true
@@ -301,6 +443,9 @@ local function rebuild(rec: Record, whole: boolean)
 		end
 		for i, weld in ipairs(leg.lowerWelds) do
 			weld.C0 = leg.lowerRests[i]
+		end
+		for i, weld in ipairs(leg.footWelds) do
+			weld.C0 = leg.footRests[i]
 		end
 	end
 	clearCache(rec)
@@ -321,6 +466,7 @@ local function rebuild(rec: Record, whole: boolean)
 	rec.wingIdle = if wings == "Butterfly" then 0.3 else 0
 	local info = InsectData[if type(species) == "string" then species else ""]
 	rec.walkOnWater = info ~= nil and info.CanWalkOnWater
+	rec.canFly = info ~= nil and info.CanFly == true
 	-- ScaleTo (transition de stade) met à l'échelle C0/C1 des Welds mais PAS l'attribut RestC0 :
 	-- on ramène donc les repos de l'échelle de construction ("AnimScale") à l'échelle actuelle.
 	local scale = rec.character:GetScale()
@@ -381,6 +527,15 @@ local function rebuild(rec: Record, whole: boolean)
 		if ratio ~= 1 then
 			restCf = restCf.Rotation + restCf.Position * ratio
 		end
+		-- Avant-bras de l'homme-insecte : plié au coude après la rotation de l'épaule.
+		local elbow = Vector3.zero
+		if code == K_CLAW then
+			local offset = child:GetAttribute("Elbow")
+			if typeof(offset) == "Vector3" then
+				code = K_FOREARM
+				elbow = offset * ratio
+			end
+		end
 
 		local sideValue = child:GetAttribute("Side")
 		local indexValue = child:GetAttribute("Index")
@@ -389,7 +544,7 @@ local function rebuild(rec: Record, whole: boolean)
 
 		-- Patte à IK : rangée dans sa structure de patte, pas dans le cache générique.
 		local segment = child:GetAttribute("LegSeg")
-		if code == K_LEG and (segment == "Upper" or segment == "Lower") then
+		if code == K_LEG and (segment == "Upper" or segment == "Lower" or segment == "Foot") then
 			maxLegIndex = math.max(maxLegIndex, index)
 			local key = side * 10 + index
 			local leg = scratchLegs[key]
@@ -421,6 +576,12 @@ local function rebuild(rec: Record, whole: boolean)
 					planted = false,
 					upperBasis = CFrame.identity,
 					lowerBasis = CFrame.identity,
+					ground = 0,
+					footWelds = {},
+					footRests = {},
+					sole = Vector3.zero,
+					plane = 0,
+					normal = Vector3.yAxis,
 				}
 				scratchLegs[key] = leg
 			end
@@ -428,6 +589,9 @@ local function rebuild(rec: Record, whole: boolean)
 			if segment == "Upper" then
 				table.insert(ikLeg.upperWelds, weld)
 				table.insert(ikLeg.upperRests, restCf)
+			elseif segment == "Foot" then
+				table.insert(ikLeg.footWelds, weld)
+				table.insert(ikLeg.footRests, restCf)
 			else
 				table.insert(ikLeg.lowerWelds, weld)
 				table.insert(ikLeg.lowerRests, restCf)
@@ -437,6 +601,12 @@ local function rebuild(rec: Record, whole: boolean)
 			if typeof(kneeOffset) == "Vector3" and typeof(toeOffset) == "Vector3" then
 				ikLeg.knee = kneeOffset * ratio
 				ikLeg.toe = toeOffset * ratio
+				local ankleOffset = child:GetAttribute("IKAnkle")
+				if typeof(ankleOffset) == "Vector3" then
+					-- Homme-insecte : l'IK vise la CHEVILLE (genou plié vers l'avant), la pointe devient le contact.
+					ikLeg.toe = ankleOffset * ratio
+					ikLeg.sole = (toeOffset - ankleOffset) * ratio
+				end
 			end
 			continue
 		end
@@ -479,6 +649,10 @@ local function rebuild(rec: Record, whole: boolean)
 		rec.indices[count] = index
 		rec.spreads[count] = spread
 		rec.biases[count] = bias
+		rec.elbows[count] = elbow
+		if child.Name == "Pelvis" then
+			rec.pelvisIndex = count
+		end
 		if code == K_SEGMENT and not scratchSegments[index] then
 			scratchSegments[index] = restCf.Position
 		end
@@ -491,6 +665,15 @@ local function rebuild(rec: Record, whole: boolean)
 	end
 	rec.count = count
 	for _, leg in pairs(scratchLegs) do
+		if leg.sole == Vector3.zero and #leg.footWelds > 0 then
+			-- "Foot" sans IKAnkle (rig Studio partiel) : pied soudé au tibia, comme avant.
+			for i, weld in ipairs(leg.footWelds) do
+				table.insert(leg.lowerWelds, weld)
+				table.insert(leg.lowerRests, leg.footRests[i])
+			end
+			table.clear(leg.footWelds)
+			table.clear(leg.footRests)
+		end
 		local a = leg.knee.Magnitude
 		local b = (leg.toe - leg.knee).Magnitude
 		-- > 0.01 : sinon le min de math.clamp dans solveLeg dépasse son max (erreur à chaque frame).
@@ -510,7 +693,27 @@ local function rebuild(rec: Record, whole: boolean)
 		end
 	end
 	table.clear(scratchLegs)
+	local groundSum = 0
+	for _, leg in ipairs(rec.legs) do
+		groundSum += leg.hip.Y + leg.toe.Y + leg.sole.Y
+	end
+	rec.pivotY = if #rec.legs > 0 then groundSum / #rec.legs else 0
 	rec.manyLegs = maxLegIndex > 4 -- scolopendre : vague le long du corps plutôt que tripodes
+	-- Rig Studio sans jambes à IK : rien à faire marcher, on reste sur le chemin générique.
+	rec.biped = container:GetAttribute("Form") == "Hybride" and #rec.legs > 0
+	if rec.biped then
+		local reachSum, hipSum = 0, Vector3.zero
+		for _, leg in ipairs(rec.legs) do
+			reachSum += leg.a + leg.b
+			hipSum += leg.hip
+		end
+		rec.bipedReach = reachSum / #rec.legs
+		rec.waist = hipSum / #rec.legs
+		local front = plan.FrontLimbs
+		rec.arms = if front == "Raptorial" then ARMS_MANTIS elseif front == "Pincers" then ARMS_PINCERS else ARMS_FISTS
+	else
+		rec.pelvisIndex = 0 -- hors bipède : tout suit le corps
+	end
 
 	-- Corps segmenté (anneaux 1..n consécutifs + pattes à IK) : chaque anneau suivra le chemin de la tête.
 	local segCount = 0
@@ -557,7 +760,7 @@ end
 
 -- IK à 2 os (hanche -> genou -> pied) puis écriture des Welds : C0 = M * repos, où M est la
 -- transformation rigide du segment dans le repère du root.
-local function solveLeg(leg: IKLeg, footLocal: Vector3, body: CFrame)
+local function solveLeg(leg: IKLeg, footLocal: Vector3, body: CFrame, footRot: CFrame?)
 	local hip, a, b = leg.hip, leg.a, leg.b
 	local toHip = footLocal - hip
 	local distance = toHip.Magnitude
@@ -584,11 +787,19 @@ local function solveLeg(leg: IKLeg, footLocal: Vector3, body: CFrame)
 	for i, weld in ipairs(leg.lowerWelds) do
 		weld.C0 = lower * leg.lowerRests[i]
 	end
+	-- Pied (homme-insecte) : tourne autour de la cheville RÉSOLUE (l'IK peut plafonner), orienté dans le
+	-- repère du root : il reste à plat sur le sol quelle que soit la pose du bassin.
+	if #leg.footWelds > 0 then
+		local m = CFrame.new(body * foot) * (footRot or CFrame.identity) * CFrame.new(-(hip + leg.toe))
+		for i, weld in ipairs(leg.footWelds) do
+			weld.C0 = m * leg.footRests[i]
+		end
+	end
 end
 
 -- Appui sous `from` à portée de `anchor` (la hanche, ou sa position prévue à l'atterrissage du pas),
 -- ou nil (vide, bord, trop bas pour la patte).
-local function groundBelow(rec: Record, from: Vector3, hip: Vector3, anchor: Vector3, up: Vector3, reach: number): Vector3?
+local function groundBelow(rec: Record, from: Vector3, hip: Vector3, anchor: Vector3, up: Vector3, reach: number): (Vector3?, Vector3)
 	-- Le rayon part de la hanche vers le haut du pied : sous une feuille / un surplomb, il ne passe pas au-dessus.
 	local start = from + up * (reach * 0.9)
 	local rise = start - hip
@@ -601,18 +812,39 @@ local function groundBelow(rec: Record, from: Vector3, hip: Vector3, anchor: Vec
 	local direction = up * (-reach * 1.9)
 	local hit = workspace:Raycast(start, direction, legRayParams)
 	local position = if hit then hit.Position else nil
+	local normal = if hit then hit.Normal else up
 	-- Gerris : la surface de l'étang porte (le flotteur de SwimController n'existe que chez son propriétaire).
 	local level = frameWaterLevel
 	if rec.walkOnWater and level and up.Y > 0.8 then
 		local t = (level - start.Y) / direction.Y
 		if t >= 0 and t <= 1 and (position == nil or position.Y < level) and isInPondZone(start) then
 			position = start + direction * t
+			normal = up
 		end
 	end
 	if position and (position - anchor).Magnitude <= reach * REACH_OK then
-		return position
+		return position, normal
 	end
-	return nil
+	return nil, up
+end
+
+-- Cycle d'un pied bipède (phase dans [0, 2pi[) : envol sur [0, swingEnd[ (de l'arrière vers l'avant, levé),
+-- puis appui (recul à vitesse constante : pas de patinage en début/fin d'appui).
+-- Renvoie l'avancée (-1 arrière .. 1 avant) et la levée (0..1).
+local function bipedFoot(phase: number, swingEnd: number): (number, number)
+	if phase < swingEnd then
+		local u = phase / swingEnd
+		return -math.cos(math.pi * u), math.sin(math.pi * u)
+	end
+	return 1 - 2 * (phase - swingEnd) / (TWO_PI - swingEnd), 0
+end
+
+-- Avance du pied gauche sur le droit (-1..1) à la phase donnée : lacet du bassin et du buste.
+local function bipedStepAhead(phase: number, swingEnd: number): number
+	local p = phase % TWO_PI
+	local left = bipedFoot(p, swingEnd)
+	local right = bipedFoot((p + math.pi) % TWO_PI, swingEnd)
+	return (left - right) * 0.5
 end
 
 -- Pas planté / pas en arc pour chaque patte, puis IK. `grounded` = corps posé (sol, mur, plafond).
@@ -631,6 +863,9 @@ local function updateLegs(rec: Record, root: BasePart, dt: number, elapsed: numb
 				leg.stepping = false
 				leg.planted = false
 				leg.lastHome = nil
+				leg.ground = 0
+				leg.plane = 0
+				leg.normal = Vector3.yAxis
 				local frame = if segmented then segFrames[leg.index] or CFrame.identity else CFrame.identity
 				for i, weld in ipairs(leg.upperWelds) do
 					weld.C0 = frame * leg.upperRests[i]
@@ -638,7 +873,102 @@ local function updateLegs(rec: Record, root: BasePart, dt: number, elapsed: numb
 				for i, weld in ipairs(leg.lowerWelds) do
 					weld.C0 = frame * leg.lowerRests[i]
 				end
+				for i, weld in ipairs(leg.footWelds) do
+					weld.C0 = frame * leg.footRests[i]
+				end
 			end
+		end
+		return
+	end
+
+	if rec.biped then
+		-- shortcut: pieds pilotés par la phase dans le repère du root (seule la hauteur vient du sol) : ~40 %
+		-- de glissement au plafond de cadence. Passer à des appuis plantés (monde) si ça se voit en course.
+		local reach, move, run = rec.bipedReach, rec.move, rec.run
+		local grounded = air < 0.5 and swim < 0.5
+		local swingEnd = TWO_PI * (1 - rec.duty)
+		local liftAmp = (BIPED_LIFT + (BIPED_RUN_LIFT - BIPED_LIFT) * run) * reach * move
+		local skew = BIPED_LIFT_SKEW + (BIPED_RUN_LIFT_SKEW - BIPED_LIFT_SKEW) * run
+		local dir = rec.walkDir
+		-- Déroulé talon -> pointe en avançant, inversé à reculons, nul en pas chassé.
+		local strike = (BIPED_HEEL_STRIKE + (BIPED_RUN_HEEL_STRIKE - BIPED_HEEL_STRIKE) * run) * move * -dir.Z
+		local toeOff = BIPED_TOE_OFF * move * -dir.Z
+		-- Pas chassés raccourcis (les pieds ne se croisent pas) ; pente raide : pas plus courts (portée de l'IK).
+		local along = Vector3.new(dir.X * BIPED_SIDE_STEP, 0, dir.Z)
+		local stride = rec.stride * move * math.clamp(math.min(legs[1].normal.Y, legs[#legs].normal.Y), 0.6, 1)
+		-- Saut : jambes tendues en montée et à la réception, genoux remontés au sommet.
+		local tuck = 0.12 + 0.22 * math.clamp(1 - math.abs(rec.velocity.Y) / 40, 0, 1)
+		local rootCFrame = root.CFrame
+		local up = rootCFrame.UpVector
+		local frame = rootCFrame * body
+		local follow = math.min(1, dt * BIPED_GROUND_RATE)
+		-- Sol de repos : le Humanoid tient le root à HipHeight + demi-hauteur au-dessus (sur le plat, un pied lit 0).
+		local humanoid = rec.humanoid
+		local floorY = if humanoid and humanoid.HipHeight > 0
+			then -(humanoid.HipHeight + root.Size.Y * 0.5)
+			else legs[1].hip.Y + legs[1].toe.Y + legs[1].sole.Y
+		local fly, drag, t = rec.fly, rec.flyDrag, rec.last + rec.seed
+		local trailFoot = body.Rotation * BIPED_TRAIL_FOOT
+		for _, leg in ipairs(legs) do
+			local home = leg.hip + leg.toe + leg.sole -- pointe du pied au repos : le contact au sol
+			local phase = (rec.gait + (if leg.side > 0 then math.pi else 0)) % TWO_PI
+			local step, lift, pitch = Vector3.zero, 0, 0
+			local planeTarget, normalTarget = 0, Vector3.yAxis
+			if grounded then
+				local probeStep: Vector3
+				if phase < swingEnd then
+					local u = phase / swingEnd
+					step = along * (-stride * math.cos(math.pi * u)) -- de l'arrière vers l'avant
+					-- Sommet tôt : le talon remonte derrière, le genou passe devant, puis le pied redescend.
+					lift = liftAmp * math.sin(math.pi * u ^ skew)
+					pitch = strike * u * u - toeOff * (1 - u) * (1 - u) -- pointe tendue au décollage, relevée avant l'attaque
+					probeStep = along * stride -- sol de l'atterrissage, anticipé pendant l'envol (marche franchie)
+				else
+					local k = (phase - swingEnd) / (TWO_PI - swingEnd)
+					step = along * (stride * (1 - 2 * k)) -- recul à vitesse constante
+					-- Talon posé puis pied à plat ; talon levé en fin d'appui.
+					pitch = strike * math.max(0, 1 - 6 * k) - toeOff * math.max(0, (k - 0.55) / 0.45)
+					probeStep = step
+				end
+				local probe = rootCFrame * (home + probeStep)
+				local hit, hitNormal = groundBelow(rec, probe, frame * leg.hip, probe, up, reach)
+				local hn = rootCFrame:VectorToObjectSpace(hitNormal)
+				if hit and hn.Y > 0.5 then
+					local q = rootCFrame:PointToObjectSpace(hit)
+					-- Plan ramené à x = z = 0 : constant sur une pente uniforme, le lissage ne traîne pas derrière le pied.
+					planeTarget = q.Y - floorY + (hn.X * q.X + hn.Z * q.Z) / hn.Y
+					normalTarget = hn
+				end
+			else
+				-- Saut : une jambe devant. Nage : battements alternés. Pointes tendues.
+				step = Vector3.new(0, 0, -reach * (0.16 * leg.side * air + 0.25 * swim * math.sin(phase)))
+				lift = reach * tuck * air
+				pitch = -(0.35 * air + 0.4 * swim)
+			end
+			leg.plane += (planeTarget - leg.plane) * follow
+			leg.normal = leg.normal:Lerp(normalTarget, follow)
+			local n = leg.normal
+			local contact = home + step
+			leg.ground = math.clamp(leg.plane - (n.X * contact.X + n.Z * contact.Z) / n.Y, -BIPED_MAX_DROP * reach, BIPED_MAX_RISE * reach)
+			contact += Vector3.new(0, leg.ground + lift, 0)
+			-- Pied épousant la pente ; talon levé (pitch < 0) : pivot sur la pointe ; pointe levée : sur la cheville.
+			local slopePitch = math.clamp(math.atan2(n.Z, n.Y), -BIPED_FOOT_MAX_SLOPE, BIPED_FOOT_MAX_SLOPE)
+			local slopeRoll = math.clamp(-math.atan2(n.X, n.Y), -0.35, 0.35)
+			local pivot = CFrame.Angles(slopePitch + math.min(0, pitch), 0, slopeRoll)
+			local ankle = contact - pivot:VectorToWorldSpace(leg.sole)
+			local footRot = if pitch > 0 then CFrame.Angles(slopePitch + pitch, 0, slopeRoll) else pivot
+			if fly > 0.001 then
+				-- Vol : jambes pendantes qui pédalent en stationnaire (repère du root : elles pendent),
+				-- traînées le long du corps couché à pleine vitesse (repère du corps), pointes tendues.
+				local pedal = math.sin(t * BIPED_FLY_DANGLE_RATE + leg.side * 1.3)
+				local hang = home + Vector3.new(0, reach * (0.12 + 0.05 * pedal), reach * (0.1 + 0.12 * pedal))
+				local trail = body * (home + Vector3.new(0, reach * 0.05, reach * (0.12 + 0.03 * pedal)))
+				local flyRot = BIPED_HANG_FOOT:Lerp(trailFoot, drag)
+				ankle = ankle:Lerp(hang:Lerp(trail, drag) - flyRot:VectorToWorldSpace(leg.sole), fly)
+				footRot = footRot:Lerp(flyRot, fly)
+			end
+			leg.foot = contact -- non nil : le retour au repos hors portée s'appliquera
+			solveLeg(leg, body:PointToObjectSpace(ankle), body, footRot)
 		end
 		return
 	end
@@ -766,8 +1096,10 @@ local function updateLegs(rec: Record, root: BasePart, dt: number, elapsed: numb
 						end
 						if overstretched or ((late or math.abs(along) > reach * 0.6) and free) then
 							-- Le pied se pose une demi-foulée DEVANT l'endroit où sera la hanche à l'atterrissage.
+							-- À l'arrêt, pas de recalage : plus vif chez le joueur (les 2 tripodes posés en ~0,2 s).
 							duration = if moving
 								then math.clamp(stride * STRIDE_TIME / homeSpeed, STEP_MIN_DURATION, STEP_MAX_DURATION)
+								elseif rec.player then 0.1
 								else 0.16
 							local travel = homeVelocity * duration
 							local landingHip = hipWorld + travel
@@ -910,10 +1242,85 @@ local function updateSegments(rec: Record, root: BasePart, fresh: boolean)
 end
 
 -- Pose du corps (repère du root) : hauteur + tangage + roulis repris du plan des pieds posés.
-local function updateBody(rec: Record, root: BasePart, dt: number): CFrame
+-- Renvoie aussi le buste relatif au corps (homme-insecte : contre-rotation ; sinon identité).
+local function updateBody(rec: Record, root: BasePart, dt: number): (CFrame, CFrame)
+	if rec.biped then
+		if rec.distSq > IK_RANGE_SQ then
+			-- Hors portée IK : jambes au repos, corps aussi.
+			rec.bodyHeight, rec.bodyPitch, rec.bodyRoll = 0, 0, 0
+			return CFrame.identity, CFrame.identity
+		end
+		-- Sans lissage (move, run et sol le sont déjà) : le rebond suit chaque pas.
+		local reach, gait, run, arms = rec.bipedReach, rec.gait, rec.run, rec.arms
+		local ground = 1 - math.max(rec.air, rec.swim) -- en l'air / dans l'eau : pas de cycle de marche
+		local move = rec.move * ground
+		local swingEnd = TWO_PI * (1 - rec.duty)
+		-- +1 : poids sur le pied gauche (milieu de son appui), -1 : sur le droit.
+		local stance = math.cos(gait - math.pi - swingEnd * 0.5)
+		-- Marche : point haut à mi-appui ; course : point bas à mi-appui, haut pendant le vol.
+		local bob = (BIPED_BOB - (BIPED_RUN_BOB + BIPED_BOB) * run) * (2 * stance * stance - 1) * move
+		-- Bassin abaissé vers le pied le plus bas (pente, marche) : sols du frame précédent (updateLegs passe après).
+		local drop = 0
+		for _, leg in ipairs(rec.legs) do
+			drop = math.min(drop, leg.ground)
+		end
+		local land = rec.land * rec.land * (3 - 2 * rec.land)
+		-- Vie à l'arrêt : respiration et appui qui passe lentement d'une jambe à l'autre.
+		local t = rec.last + rec.seed
+		local idle = (1 - rec.move) * ground
+		local breath = math.sin(t * BIPED_BREATH_RATE) * idle
+		local shift = math.sin(t * BIPED_SHIFT_RATE) * idle
+		local walkHeight = drop
+			- reach * (BIPED_CROUCH + (BIPED_WALK_CROUCH + (BIPED_RUN_CROUCH - BIPED_WALK_CROUCH) * run) * move - bob + BIPED_LAND_SQUASH * land)
+			+ reach * BIPED_BREATH * breath
+		-- Penché : course + démarrage / freinage + réception + voûte d'espèce, plafonné.
+		local walkPitch = math.clamp(
+			-((BIPED_LEAN + (BIPED_RUN_LEAN - BIPED_LEAN) * run) * move * math.max(0, -rec.walkDir.Z) + BIPED_BRAKE_LEAN * rec.moveGap * ground * (1 - land) + BIPED_LAND_PITCH * land + arms.hunch),
+			-BIPED_MAX_LEAN,
+			BIPED_MAX_BACK_LEAN
+		)
+		local sway = (1 - 0.6 * run) * move * stance
+		local swayRoll = BIPED_ROLL * sway + BIPED_SHIFT_ROLL * shift
+		-- Virage : tout le corps penche vers l'intérieur (omega.Y > 0 = virage à gauche, roulis > 0 = vers -X).
+		local v = rec.velocity
+		local hspeed = math.sqrt(v.X * v.X + v.Z * v.Z)
+		local bank = math.clamp(rec.omega.Y * hspeed * BIPED_BANK, -BIPED_MAX_BANK, BIPED_MAX_BANK) * ground
+		-- Hanche gauche en avant avec le pied gauche (lacet > 0 avance le côté +X) ; le buste suit en retard.
+		local yaw = -BIPED_HIP_YAW * move * bipedStepAhead(gait, swingEnd)
+		local chestYaw = BIPED_CHEST_TWIST * BIPED_HIP_YAW * move * bipedStepAhead(gait - BIPED_LAG, swingEnd)
+		-- Vol : couché avec la vitesse, redressé en montée, plongé en piqué, penché dans les virages.
+		local fly = rec.fly
+		local flyPitch, flyRoll, flyHeight, drag = 0, 0, 0, rec.flyDrag
+		if fly > 0.001 then
+			flyPitch = math.clamp(
+				-(BIPED_FLY_HOVER_LEAN + (BIPED_FLY_LEAN - BIPED_FLY_HOVER_LEAN) * drag) + BIPED_FLY_CLIMB * rec.flyClimb,
+				-BIPED_FLY_MAX_PITCH,
+				0.3
+			)
+			flyRoll = math.clamp(rec.omega.Y * hspeed * BIPED_FLY_BANK, -BIPED_FLY_MAX_BANK, BIPED_FLY_MAX_BANK)
+			flyHeight = reach * BIPED_FLY_BOB * math.sin(t * BIPED_FLY_BOB_RATE) * (1 - drag)
+		end
+		local walk = 1 - fly
+		rec.bodyHeight = walkHeight * walk + flyHeight * fly
+		-- Marche : 40 % du penché au bassin, 60 % au buste. Vol : tout le corps pivote, le buste se cambre.
+		local pelvisPitch = walkPitch * 0.4 * walk + flyPitch * fly
+		local chestPitch = (walkPitch * 0.6 + BIPED_BREATH_PITCH * breath) * walk + BIPED_FLY_ARCH * drag * fly
+		rec.bodyPitch = pelvisPitch + chestPitch
+		rec.bodyRoll = (swayRoll + bank) * walk + flyRoll * fly
+		local toWaist, fromWaist = CFrame.new(rec.waist), CFrame.new(-rec.waist)
+		local pelvis = CFrame.new(-reach * (BIPED_SWAY * sway + BIPED_SHIFT * shift) * walk, rec.bodyHeight, 0)
+			* toWaist
+			* CFrame.fromEulerAnglesYXZ(pelvisPitch, yaw * walk, rec.bodyRoll)
+			* fromWaist
+		-- Buste : contre-rotation (épaules opposées aux hanches), épaules presque à plat (le virage, lui, reste).
+		local chest = toWaist * CFrame.fromEulerAnglesYXZ(chestPitch, chestYaw * walk, -swayRoll * 0.7 * walk) * fromWaist
+		return pelvis, chest
+	end
 	local targetHeight, targetPitch, targetRoll = 0, 0, 0
 	local legs = rec.legs
 	if #legs > 0 and not rec.segmented and rec.distSq <= IK_RANGE_SQ and rec.air < 0.5 and rec.swim < 0.5 then
+		-- Moins de 3 pieds posés (tripode levé) : on garde la pose au lieu de retomber à plat.
+		targetHeight, targetPitch, targetRoll = rec.bodyHeight, rec.bodyPitch, rec.bodyRoll
 		local rootCFrame = root.CFrame
 		local n, stepping, reachSum = 0, 0, 0
 		local sx, sz, sy, sxx, szz, sxz, sxy, szy = 0, 0, 0, 0, 0, 0, 0, 0
@@ -964,7 +1371,9 @@ local function updateBody(rec: Record, root: BasePart, dt: number): CFrame
 	rec.bodyHeight += (targetHeight - rec.bodyHeight) * alpha
 	rec.bodyPitch += (targetPitch - rec.bodyPitch) * alpha
 	rec.bodyRoll += (targetRoll - rec.bodyRoll) * alpha
-	return CFrame.new(0, rec.bodyHeight, 0) * CFrame.Angles(rec.bodyPitch, 0, rec.bodyRoll)
+	-- Rotation autour du sol sous l'insecte : sur une pente, tête et pinces restent à leur hauteur de repos.
+	local p = rec.pivotY
+	return CFrame.new(0, rec.bodyHeight + p, 0) * CFrame.Angles(rec.bodyPitch, 0, rec.bodyRoll) * CFrame.new(0, -p, 0), CFrame.identity
 end
 
 -- Rotation du cou (repère du corps). Joueur local seulement : la caméra des autres n'est pas connue ici.
@@ -985,11 +1394,18 @@ local function updateHead(rec: Record, root: BasePart, body: CFrame, dt: number)
 		local pitch = math.atan2(look.Y, horizontal)
 		targetYaw = math.clamp(yaw * HEAD_FOLLOW, -HEAD_MAX_YAW, HEAD_MAX_YAW) * fade
 		targetPitch = math.clamp(pitch * HEAD_FOLLOW, -HEAD_MAX_PITCH, HEAD_MAX_PITCH) * fade
+	elseif rec.biped then
+		-- Homme-insecte vu par les autres : le regard balaie lentement les alentours à l'arrêt.
+		local t, still = rec.last + rec.seed, 1 - rec.move
+		targetYaw = BIPED_LOOK * math.sin(t * 0.29) * still
+		targetPitch = 0.3 * BIPED_LOOK * math.sin(t * 0.41) * still
 	end
 	local alpha = math.min(1, dt * HEAD_RATE)
 	rec.headYaw += (targetYaw - rec.headYaw) * alpha
 	rec.headPitch += (targetPitch - rec.headPitch) * alpha
-	return CFrame.new(neck) * CFrame.fromEulerAnglesYXZ(rec.headPitch, rec.headYaw, 0) * CFrame.new(-neck)
+	-- Homme-insecte : la tête garde l'horizon quand le buste se penche (et regarde devant en vol couché).
+	local level = if rec.biped then math.clamp(rec.bodyPitch * (0.5 + 0.25 * rec.fly), -0.9, 0.3) else 0
+	return CFrame.new(neck) * CFrame.fromEulerAnglesYXZ(rec.headPitch - level, rec.headYaw, 0) * CFrame.new(-neck)
 end
 
 local function animate(rec: Record, root: BasePart, humanoid: Humanoid, now: number)
@@ -1016,6 +1432,15 @@ local function animate(rec: Record, root: BasePart, humanoid: Humanoid, now: num
 	if rec.player then
 		rec.velocity = root.AssemblyLinearVelocity
 		speed = rec.velocity.Magnitude
+		if rec.biped then
+			-- Bipède : vitesse dans le plan du root (un tremblement vertical à l'arrêt ne fait pas marcher).
+			local v = root.CFrame:VectorToObjectSpace(rec.velocity)
+			speed = math.sqrt(v.X * v.X + v.Z * v.Z)
+			if speed > 0.3 * rec.bipedReach then
+				-- Sens de marche : recul / pas chassé en caméra verrouillée ; lissé (virages, demi-tour sans NaN).
+				rec.walkDir = rec.walkDir:Lerp(Vector3.new(v.X, 0, v.Z) / speed, math.min(1, dt * 8))
+			end
+		end
 	else
 		-- Root ancrée : vitesse = déplacement lissé (la réplication arrive par à-coups).
 		local lastPos = rec.lastPos
@@ -1044,23 +1469,86 @@ local function animate(rec: Record, root: BasePart, humanoid: Humanoid, now: num
 		end
 	end
 	local waterLevel = frameWaterLevel
-	local swimming = waterLevel ~= nil and position.Y < waterLevel and isInPondZone(position)
+	-- Bipède (homme-insecte) : nage dès le ventre (même point que SwimController).
+	local floatY = position.Y - (if rec.biped then root.Size.Y * 0.25 else 0)
+	local swimming = waterLevel ~= nil and floatY < waterLevel and isInPondZone(position)
 	local airborne = false
+	-- "Flying" : posé par WildInsectService (PNJ, répliqué) ou par FlightController (joueur local seulement).
+	local flyingTag = rec.character:GetAttribute("Flying") == true
 	if not swimming and rec.player then
 		local state = humanoid:GetState()
-		-- UpVector : un grimpeur collé à un mur est aussi en "Freefall", mais penché ; en vol on reste droit.
-		airborne = (state == FREEFALL or state == JUMPING) and root.CFrame.UpVector.Y > 0.8
-	elseif not swimming and rec.character:GetAttribute("Flying") == true then
+		-- UpVector : un grimpeur collé à un mur est aussi en "Freefall", mais penché. Le vol (jamais en grimpant)
+		-- passe outre : roulis + tangage du root en virage piqué frôlent la limite.
+		airborne = flyingTag or ((state == FREEFALL or state == JUMPING) and root.CFrame.UpVector.Y > 0.8)
+	elseif not swimming and flyingTag then
 		airborne = true -- PNJ volant (WildInsectService) : ailes battantes, pattes pendantes
+	end
+
+	if rec.biped then
+		-- Vol : étiquette "Flying" ; autres joueurs (étiquette non répliquée) : en l'air depuis un moment sans
+		-- tomber comme une pierre (le vol annule la gravité).
+		rec.airTime = if airborne then rec.airTime + dt else 0
+		local flying = airborne
+			and rec.canFly
+			and (flyingTag or (rec.player ~= Players.LocalPlayer and rec.airTime > BIPED_FLY_AFTER and rec.velocity.Y > -BIPED_FLY_MAX_FALL))
+		rec.fly += ((if flying then 1 else 0) - rec.fly) * math.min(1, dt * BIPED_FLY_BLEND)
+		if rec.fly > 0.001 then
+			-- Le corps suit la vitesse avec inertie : couché quand on fonce, droit en stationnaire.
+			local v = root.CFrame:VectorToObjectSpace(rec.velocity)
+			local full = BIPED_FLY_FULL * rec.bipedReach
+			local follow = math.min(1, dt * BIPED_FLY_FOLLOW)
+			rec.flyDrag += (math.clamp(-v.Z / full, 0, 1) - rec.flyDrag) * follow
+			rec.flyClimb += (math.clamp(rec.velocity.Y / full, -1, 1) - rec.flyClimb) * follow
+		else
+			rec.flyDrag, rec.flyClimb = 0, 0
+		end
+		-- Réception d'un saut : tassement proportionnel à la vitesse de chute max.
+		if airborne then
+			rec.fall = math.max(rec.fall, -rec.velocity.Y)
+		else
+			if rec.fall > BIPED_LAND_MIN_FALL and not swimming then
+				rec.land = math.min(1, rec.fall / BIPED_LAND_FULL_FALL)
+			end
+			rec.fall = 0
+		end
+		rec.land = math.max(0, rec.land - dt / BIPED_LAND_TIME)
 	end
 
 	local alpha = math.min(1, dt * 10)
 	rec.air += ((if airborne then 1 else 0) - rec.air) * alpha
 	rec.swim += ((if swimming then 1 else 0) - rec.swim) * alpha
-	rec.move += ((if airborne then 0 else math.min(1, speed / 3)) - rec.move) * alpha
+	local moveTarget = if airborne then 0 else math.min(1, speed / 3)
+	-- Joueur qui s'arrête : le cycle retombe en ~0,1 s (départ inchangé).
+	local moveRate = if rec.player and moveTarget < rec.move then 20 else 10
+	if rec.biped then
+		-- Bipède : zone morte (rafale, micro-glissade), départ vif, arrêt net.
+		moveTarget = if airborne then 0 else math.clamp((speed - BIPED_DEADZONE) / 3, 0, 1)
+		rec.moveGap = if airborne then 0 else moveTarget - rec.move
+		moveRate = if moveTarget < rec.move then BIPED_STOP_RATE else BIPED_START_RATE
+	end
+	rec.move += (moveTarget - rec.move) * math.min(1, dt * moveRate)
 	local air, swim, move = rec.air, rec.swim, rec.move
 
 	local gaitRate = if swimming then 4 + speed * 0.5 else math.min(6 + speed * 0.8, 22)
+	if rec.biped and not swimming then
+		local reach = rec.bipedReach
+		local run = math.clamp((speed / reach - BIPED_RUN_FROM) / (BIPED_RUN_FULL - BIPED_RUN_FROM), 0, 1)
+		rec.run += (run - rec.run) * alpha
+		local stride = (BIPED_STRIDE + (BIPED_RUN_STRIDE - BIPED_STRIDE) * rec.run) * reach
+		-- Cadence sans glissement (pied au sol BIPED_WALK_DUTY du cycle), plafonnée selon la vitesse relative à la jambe.
+		local cadence = math.min(
+			BIPED_WALK_DUTY * 0.5 * speed / stride,
+			math.clamp(BIPED_CADENCE_PER_REACH * speed / reach, BIPED_MIN_CADENCE_CAP, BIPED_MAX_CADENCE)
+		)
+		-- Au plafond : appui raccourci pour que le pied posé recule à la vitesse du corps (lissé : la vitesse
+		-- répliquée des autres joueurs est bruitée).
+		local duty = if speed > 0.1
+			then math.clamp(2 * cadence * stride / speed, BIPED_MIN_DUTY, BIPED_WALK_DUTY)
+			else BIPED_WALK_DUTY
+		rec.duty += (duty - rec.duty) * alpha
+		rec.stride = stride
+		gaitRate = TWO_PI * cadence * move
+	end
 	rec.gait = (rec.gait + dt * gaitRate) % TWO_PI
 	-- Pas de phase plafonné : évite le repliement (battement stroboscopique) à bas FPS.
 	rec.wingPhase = (rec.wingPhase + math.min(dt * rec.wingRate, 1.2)) % TWO_PI
@@ -1084,26 +1572,33 @@ local function animate(rec: Record, root: BasePart, humanoid: Humanoid, now: num
 		end
 	end
 
-	local body = updateBody(rec, root, dt)
+	local body, waist = updateBody(rec, root, dt)
 	local segmented = rec.segmented
 	-- Pas de bond pour un corps segmenté : les anneaux suivent le chemin, la tête s'en décollerait.
 	local lungeZ, lungePitch = 0, 0
 	if lunge ~= 0 and not segmented then
 		lungeZ = -lunge * BITE_LUNGE * rec.scale
 		lungePitch = -lunge * BITE_DIP
-		body = CFrame.new(0, 0, lungeZ) * body * CFrame.Angles(lungePitch, 0, 0)
+		if rec.biped then
+			-- Homme-insecte : le buste frappe, bassin et pieds restent en place.
+			waist = CFrame.new(0, 0, lungeZ) * waist * CFrame.Angles(lungePitch, 0, 0)
+		else
+			body = CFrame.new(0, 0, lungeZ) * body * CFrame.Angles(lungePitch, 0, 0)
+		end
 	end
 	if segmented then
 		updateSegments(rec, root, fresh)
 	end
 	local segOf, segFrames = rec.segOf, rec.segFrames
-	local headCf = body * updateHead(rec, root, body, dt)
+	local chest = body * waist
+	local headCf = chest * updateHead(rec, root, chest, dt)
 	-- Parts fixes : réécrites seulement quand la pose bouge (sinon des centaines de C0 par frame et par insecte).
 	local bodySig = Vector3.new(rec.bodyHeight + lungeZ, rec.bodyPitch + lungePitch, rec.bodyRoll)
 	local headSig = Vector3.new(rec.headYaw, rec.headPitch, 0)
 	local drawn = rec.drawnBody
 	-- Seuil ~0.1° / 2 millièmes de studs : le lissage ne réécrit pas tout pour des écarts invisibles.
-	local bodyPosed = drawn == nil or (bodySig - drawn).Magnitude > 2e-3
+	-- Bipède proche : bassin / buste tournent, respirent et volent sans que bodySig le voie.
+	local bodyPosed = drawn == nil or (bodySig - drawn).Magnitude > 2e-3 or (rec.biped and rec.distSq <= IK_RANGE_SQ)
 	local headPosed = bodyPosed or (headSig - rec.drawnHead).Magnitude > 2e-3
 	if bodyPosed then
 		rec.drawnBody = bodySig
@@ -1122,6 +1617,8 @@ local function animate(rec: Record, root: BasePart, humanoid: Humanoid, now: num
 	local windFlutter = math.sin(t * (7 + windStrength * 8)) * 0.09 * windStrength
 	local windPitch = math.clamp(localWind.Z * 0.015, -0.32, 0.32)
 	local windYaw = math.clamp(-localWind.X * 0.014, -0.28, 0.28)
+	local swingEnd = TWO_PI * (1 - rec.duty)
+	local pelvisIndex = rec.pelvisIndex
 	local lastKind, lastSide, lastIndex = 0, 0, 0
 	local rot = CFrame.identity
 	for i = 1, count do
@@ -1181,8 +1678,35 @@ local function animate(rec: Record, root: BasePart, humanoid: Humanoid, now: num
 				rot = CFrame.Angles(rx, math.sin(t * 1.1 + side * 1.3) * 0.06 + math.sin(gait) * 0.2 * swim, 0)
 			elseif kind == K_JAW then
 				rot = CFrame.Angles(0, -side * (0.04 + 0.04 * math.sin(t * 3.1) + jawOpen), 0)
-			elseif kind == K_CLAW then
-				rot = CFrame.Angles(math.sin(t * 1.3 + side) * 0.04 + 0.7 * jawOpen, 0, 0)
+			elseif kind == K_CLAW or kind == K_FOREARM then
+				local armX, armZ, flex = 0, 0, 0
+				if rec.biped then
+					-- Homme-insecte : le bras avance quand le pied du même côté recule (+X = vers l'avant), en retard
+					-- sur le buste ; l'avant-bras suit encore après (le coude fouette au lieu de bouger d'un bloc).
+					local arms, run = rec.arms, rec.run
+					local amp = -(arms.swing + (arms.runSwing - arms.swing) * run) * move
+					local phase = gait + (if side > 0 then math.pi else 0) - 2 * BIPED_LAG
+					local swing = amp * bipedFoot(phase % TWO_PI, swingEnd)
+					local late = amp * bipedFoot((phase - BIPED_LAG) % TWO_PI, swingEnd)
+					armX = swing + arms.carry * run * move
+					armZ = side * arms.splay * move
+					flex = (arms.elbow + (arms.runElbow - arms.elbow) * run) * move + 0.3 * math.max(0, late)
+					local fly = rec.fly
+					if fly > 0.001 then
+						-- Vol : bras en balancier en stationnaire, plaqués (poings) ou en garde (faux, pinces) en vitesse.
+						local drag = rec.flyDrag
+						local balance = math.sin(t * 1.9 + side) * 0.1 * (1 - drag)
+						armX += ((arms.hoverX + balance) * (1 - drag) + arms.flyX * drag - armX) * fly
+						armZ += (side * (arms.hoverSplay * (1 - drag) + arms.flySplay * drag) - armZ) * fly
+						flex += (arms.hoverElbow * (1 - drag) + arms.flyElbow * drag - flex) * fly
+					end
+				end
+				rot = CFrame.Angles(math.sin(t * 1.3 + side) * 0.04 + 0.7 * jawOpen + armX, 0, armZ)
+				if kind == K_FOREARM then
+					-- Coude APRÈS l'épaule : plié en marchant, armé puis détendu à la frappe.
+					local elbow = rec.elbows[i]
+					rot = rot * CFrame.new(elbow) * CFrame.Angles(math.max(-0.1, flex + 0.6 * jawOpen), 0, 0) * CFrame.new(-elbow)
+				end
 			elseif kind == K_SEGMENT and segmented then
 				rot = CFrame.identity -- la courbure vient du chemin de la tête
 			elseif kind == K_SEGMENT then
@@ -1197,7 +1721,9 @@ local function animate(rec: Record, root: BasePart, humanoid: Humanoid, now: num
 				rot = CFrame.identity
 			end
 		end
-		welds[i].C0 = (if seg > 0 then segFrames[seg] elseif heads[i] then headCf else body) * rests[i] * rot
+		welds[i].C0 = (if seg > 0 then segFrames[seg] elseif heads[i] then headCf elseif i == pelvisIndex then body else chest)
+			* rests[i]
+			* rot
 	end
 	updateLegs(rec, root, dt, elapsed, air, swim, body)
 end
@@ -1280,6 +1806,7 @@ local function track(key: Instance, player: Player?, character: Model)
 		bodyHeight = 0,
 		bodyPitch = 0,
 		bodyRoll = 0,
+		pivotY = 0,
 		headYaw = 0,
 		headPitch = 0,
 		drawnBody = nil,
@@ -1307,6 +1834,24 @@ local function track(key: Instance, player: Player?, character: Model)
 		biteAt = -10,
 		scale = 1,
 		manyLegs = false,
+		biped = false,
+		bipedReach = 1,
+		run = 0,
+		duty = BIPED_WALK_DUTY,
+		stride = 0,
+		moveGap = 0,
+		fall = 0,
+		land = 0,
+		arms = ARMS_FISTS,
+		elbows = {},
+		pelvisIndex = 0,
+		waist = Vector3.zero,
+		walkDir = Vector3.new(0, 0, -1),
+		canFly = false,
+		airTime = 0,
+		fly = 0,
+		flyDrag = 0,
+		flyClimb = 0,
 		scorpion = false,
 		wingRate = 65,
 		wingIdle = 0,

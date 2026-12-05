@@ -15,6 +15,7 @@ local TweenService = game:GetService("TweenService")
 
 local InsectData = require(ReplicatedStorage.shared.InsectData)
 local SeasonConfig = require(ReplicatedStorage.shared.SeasonConfig)
+local SeasonZones = require(ReplicatedStorage.shared.SeasonZones)
 local UiTheme = require(script.Parent.UiTheme)
 local CreatureViewport = require(script.Parent.CreatureViewport)
 local ClientState = require(script.Parent.Parent.state.ClientState)
@@ -655,28 +656,46 @@ function SurvivalHudView.Mount()
 		refreshPortrait3D(true)
 	end
 
-	local lastSeasonId = workspace:GetAttribute("CurrentSeason")
-	local function refreshSeason()
-		local seasonId = workspace:GetAttribute("CurrentSeason")
-		local seasonInfo = if typeof(seasonId) == "string" then SeasonConfig.Seasons[seasonId] else nil
-		local displayName = workspace:GetAttribute("SeasonDisplayName")
-		if typeof(displayName) ~= "string" then
-			displayName = if seasonInfo then seasonInfo.DisplayName else tostring(seasonId or "?")
+	-- Zone de saison du joueur (SeasonZones, même règle nette que le serveur) ; caméra en attendant le perso.
+	local function focusPosition(): Vector3?
+		local character = player.Character
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		if root and root:IsA("BasePart") then
+			return root.Position
 		end
-		local palette = UiTheme.GetSeasonPalette(if typeof(seasonId) == "string" then seasonId else nil)
-		seasonLabel.Text = displayName :: string
+		local camera = workspace.CurrentCamera
+		return if camera then camera.CFrame.Position else nil
+	end
+
+	local currentZone: string? = nil
+	local pendingZone: string? = nil
+	local function refreshSeason()
+		local position = focusPosition()
+		if not position then
+			return
+		end
+		local zone = SeasonZones.At(position)
+		if zone == currentZone then
+			pendingZone = nil
+			return
+		end
+		if currentZone ~= nil and zone ~= pendingZone then
+			pendingZone = zone -- annoncée au sondage suivant seulement : pas de clignotement sur un axe
+			return
+		end
+		pendingZone = nil
+		local seasonInfo = SeasonConfig.Seasons[zone]
+		local palette = UiTheme.GetSeasonPalette(zone)
+		seasonLabel.Text = seasonInfo.DisplayName
 		seasonLabel.TextColor3 = palette.Accent
 		UiTheme.Tween(panelStroke, 0.5, { Color = palette.Accent:Lerp(Colors.Border, 0.5) })
-
-		if typeof(seasonId) == "string" then
-			ClientState.CurrentSeason = seasonId
-			if lastSeasonId ~= nil and seasonId ~= lastSeasonId and seasonInfo then
-				showSeasonBanner(seasonId, seasonInfo.DisplayName, seasonInfo.Description)
-				seasonLabel.TextTransparency = 1
-				UiTheme.Tween(seasonLabel, 0.8, { TextTransparency = 0 })
-			end
-			lastSeasonId = seasonId
+		ClientState.CurrentSeason = zone
+		if currentZone ~= nil then
+			showSeasonBanner(zone, seasonInfo.DisplayName, seasonInfo.Description)
+			seasonLabel.TextTransparency = 1
+			UiTheme.Tween(seasonLabel, 0.8, { TextTransparency = 0 })
 		end
+		currentZone = zone
 	end
 
 	local COMPASS_ARROWS = { "→", "↘", "↓", "↙", "←", "↖", "↑", "↗" }
@@ -686,12 +705,12 @@ function SurvivalHudView.Mount()
 			windLabel.TextColor3 = Colors.Accent
 			return
 		end
-		local precip = workspace:GetAttribute("Precipitation")
-		local rainAttr = workspace:GetAttribute("RainIntensity")
-		local rainIntensity = if typeof(rainAttr) == "number" then rainAttr else 0
-		local isHeavyRain = workspace:GetAttribute("RainHeavy") == true or rainIntensity >= 0.7
+		local position = focusPosition()
+		local precip = if position then SeasonZones.Info(position).Precipitation else "None"
+		local rainIntensity = if position then SeasonZones.RainAt(position) else 0
+		local isHeavyRain = rainIntensity >= 0.7
 		local rainPrefix = ""
-		if precip == "Rain" and rainIntensity > 0.03 then
+		if rainIntensity > 0.03 then
 			if isHeavyRain then
 				rainPrefix = "⛈️ Déluge · "
 			elseif rainIntensity >= 0.42 then
@@ -760,13 +779,18 @@ function SurvivalHudView.Mount()
 	player:GetAttributeChangedSignal("IsMother"):Connect(refreshGrowth)
 	player:GetAttributeChangedSignal("HasConfirmedSpawn"):Connect(refreshGrowth)
 	player:GetAttributeChangedSignal("InShelterOrColony"):Connect(refreshWind)
-	workspace:GetAttributeChangedSignal("CurrentSeason"):Connect(refreshSeason)
-	workspace:GetAttributeChangedSignal("SeasonDisplayName"):Connect(refreshSeason)
 	workspace:GetAttributeChangedSignal("WindVector"):Connect(refreshWind)
 	workspace:GetAttributeChangedSignal("WindGust"):Connect(refreshWind)
-	workspace:GetAttributeChangedSignal("Precipitation"):Connect(refreshWind)
 	workspace:GetAttributeChangedSignal("RainIntensity"):Connect(refreshWind)
-	workspace:GetAttributeChangedSignal("RainHeavy"):Connect(refreshWind)
+
+	-- Aucun signal quand on change de zone : sondage léger de la position.
+	task.spawn(function()
+		while true do
+			task.wait(0.5)
+			refreshSeason()
+			refreshWind()
+		end
+	end)
 
 	task.spawn(function()
 		local lastMinuteOfDay = -1

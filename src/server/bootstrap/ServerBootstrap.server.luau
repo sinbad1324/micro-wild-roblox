@@ -13,7 +13,6 @@ local Remotes = require(ReplicatedStorage.shared.Remotes)
 local services = ServerScriptService.services
 local MovementService = require(services.MovementService)
 local StatusEffectService = require(services.StatusEffectService)
-local SeasonService = require(services.SeasonService)
 local WorldGenerationService = require(services.WorldGenerationService)
 local GrowthAndNestService = require(services.GrowthAndNestService)
 local ProgressionService = require(services.ProgressionService)
@@ -31,6 +30,7 @@ local TransformService = require(services.TransformService)
 local DigService = require(services.DigService)
 local AnimalService = require(services.AnimalService)
 local SeasonVisualService = require(services.SeasonVisualService)
+local WorldEventService = require(services.WorldEventService)
 local EvolutionDomain = require(ServerScriptService.domain.EvolutionDomain)
 local GameConstants = require(ServerScriptService.constant.GameConstants)
 local ShowcaseService = require(services.ShowcaseService)
@@ -52,7 +52,6 @@ game:GetService("StarterPlayer").LoadCharacterAppearance = false
 -- 1. Boucle de jeu critique.
 start("MovementService", MovementService.Start)
 start("StatusEffectService", StatusEffectService.Start)
-start("SeasonService", SeasonService.Start)
 -- Le monde (sol, mare/PondWaterLevel, abris, nourriture) avant tout ce qui le lit.
 start("WorldGenerationService", WorldGenerationService.Start)
 -- Nids IA (posés sur le spawn et dans la mare générés ci-dessus).
@@ -87,6 +86,8 @@ start("TransformService", TransformService.Start)
 start("DigService", DigService.Start)
 start("AnimalService", AnimalService.Start)
 start("SeasonVisualService", SeasonVisualService.Start)
+-- Orages / éclipses : après SeasonVisualService (pilote sa pluie).
+start("WorldEventService", WorldEventService.Start)
 
 -- 3. Galerie d'exemples de tous les modèles 3D (désactivable dans GameConstants).
 if GameConstants.SHOWCASE_IN_GAME then

@@ -295,6 +295,9 @@ function NotificationToastView.Mount()
 		end
 		local remote = notifyRemote :: RemoteEvent
 		remote.OnClientEvent:Connect(function(message: unknown, kind: unknown)
+			if kind == "reveal" then
+				return -- carte de métamorphose plein écran (CodexView), pas un toast
+			end
 			spawnToast(tostring(message), tostring(kind))
 		end)
 	end)

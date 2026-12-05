@@ -30,6 +30,7 @@ local ROWS: { { string } } = {
 	{ "T", "Transporter la nourriture au nid" },
 	{ "Y", "Transformation homme-insecte (niveau requis, durée limitée)" },
 	{ "B (près du nid)", "Construire son nid : R tourner, clic poser, X supprimer" },
+	{ "J", "Codex : espèces, formes adultes, mutations découvertes" },
 	{ "H", "Afficher / masquer cette aide" },
 }
 

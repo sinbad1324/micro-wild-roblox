@@ -12,6 +12,8 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Breathing = require(ReplicatedStorage.shared.Breathing)
 
 local InsectData = require(ReplicatedStorage.shared.InsectData)
+local InsectBodyPlans = require(ReplicatedStorage.shared.InsectBodyPlans)
+local Genetics = require(ReplicatedStorage.shared.Genetics)
 local UiTheme = require(script.Parent.UiTheme)
 local CreatureViewport = require(script.Parent.CreatureViewport)
 
@@ -22,6 +24,39 @@ local mounted = false
 local Colors = UiTheme.Colors
 
 local KILL_CREDIT_SECONDS = 15
+
+-- Indice d'une forme / mutation / variante encore jamais obtenue : donne un but à la prochaine vie.
+local function undiscoveredHint(player: Player): string?
+	local raw = player:GetAttribute("Codex")
+	local ok, codex = pcall(function()
+		return if type(raw) == "string" then HttpService:JSONDecode(raw) else nil
+	end)
+	local known: { [string]: boolean } = {}
+	if ok and type(codex) == "table" then
+		for _, ids in pairs(codex :: { [string]: any }) do
+			for _, id in ipairs(if type(ids) == "table" then ids else {}) do
+				known[id] = true
+			end
+		end
+	end
+	local hints: { string } = {}
+	for _, m in ipairs(Genetics.MORPHS) do
+		if not known[m.Id] and m.Rarity ~= "Secret" then
+			table.insert(hints, string.format("une forme %s : %s", string.lower(Genetics.RARITIES[m.Rarity].Name), m.Hint))
+		end
+	end
+	for id, m in pairs(InsectBodyPlans.Mutations) do
+		if not known[id] and m.Rarity ~= "Secret" then
+			table.insert(hints, string.format("une mutation %s : %s", string.lower(Genetics.RARITIES[m.Rarity].Name), m.Hint))
+		end
+	end
+	for _, c in ipairs(Genetics.COMBOS) do
+		if not known[c.Id] then
+			table.insert(hints, "une variante unique : " .. c.Hint)
+		end
+	end
+	return if #hints > 0 then hints[math.random(1, #hints)] else nil
+end
 
 local STAGE_NAMES: { [string]: string } = {
 	Oeuf = "🥚 Œuf",
@@ -150,6 +185,10 @@ function DeathScreenView.Mount()
 		else
 			text ..= "\nPresque ! Battez vos records à la prochaine vie."
 		end
+		local hint = undiscoveredHint(player)
+		if hint then
+			text ..= "\n🔒 À découvrir, " .. hint
+		end
 		recordLabel.Text = text
 	end
 	player:GetAttributeChangedSignal("LastLife"):Connect(refreshRecords)
@@ -225,7 +264,7 @@ function DeathScreenView.Mount()
 
 		causeLabel.Text = string.format("%s  ·  stade atteint : %s", deathCause(character), STAGE_NAMES[lifeStage] or lifeStage)
 		keptLabel.Text = string.format(
-			"🧬 Conservés : Points d'Évolution (%d), Kills, mutations débloquées\n🍂 Perdus : stade, croissance et mutation de cette vie",
+			"🧬 Conservés : Points d'Évolution (%d), Kills, découvertes du Codex\n🍂 Perdus : stade, croissance, forme adulte et mutation de cette vie",
 			math.floor(numberAttribute("EvolutionPoints", 0))
 		)
 		refreshRecords()

@@ -11,8 +11,11 @@
 -- API : SfxController.Play(name, at?) — `at` = position (son 3D) ou nil (son 2D d'interface).
 
 local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local SoundService = game:GetService("SoundService")
+
+local SeasonZones = require(ReplicatedStorage.shared.SeasonZones)
 
 local SfxController = {}
 
@@ -194,7 +197,8 @@ local function startAmbience()
 		local targetWind = math.clamp(strength / 30, 0, 1) * 0.12
 		wind.Volume += (targetWind - wind.Volume) * math.min(1, step * 2)
 		wind.PlaybackSpeed = 0.55 + math.clamp(strength / 30, 0, 1) * 0.35
-		local raining = workspace:GetAttribute("Precipitation") == "Rain"
+		local camera = workspace.CurrentCamera
+		local raining = camera ~= nil and SeasonZones.RainAt(camera.CFrame.Position) > 0.03
 		rain.Volume += ((if raining then 0.1 else 0) - rain.Volume) * math.min(1, step * 1.5)
 	end)
 end

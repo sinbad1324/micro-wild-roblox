@@ -156,6 +156,13 @@ type Record = {
 	lastLook: Vector3?,
 	turn: number, -- vitesse de lacet lissée (rad/s, + = vers la droite)
 	bodyOffset: CFrame, -- mouvement du corps (animaux de l'IA : appliqué sur la Root lissée)
+	-- Animal joué : inclinaison de la soudure AnimalMount selon la pente (le root du joueur reste droit).
+	mount: Weld?,
+	mountRest: CFrame, -- C0 posé par le serveur (relu s'il le change : ScaleTo, nouveau corps)
+	mountWritten: CFrame?,
+	slopePitch: number,
+	slopeRoll: number,
+	slopeAt: number,
 }
 
 local records: { [Instance]: Record } = {}
@@ -242,6 +249,11 @@ local function rebuild(rec: Record)
 	rec.root = root
 	if not root then
 		return
+	end
+	local mount = if rec.owner then root:FindFirstChild("AnimalMount") else nil
+	if mount ~= rec.mount then
+		rec.mount = if mount and mount:IsA("Weld") then mount else nil
+		rec.mountWritten = nil -- relit le C0 serveur au prochain frame
 	end
 
 	table.clear(scratchChildren)
@@ -340,7 +352,9 @@ local function animate(rec: Record, root: BasePart, now: number)
 		local speed = delta.Magnitude / elapsed
 		local climb = delta.Y / elapsed
 		if speed < MAX_SPEED then
-			local a = math.min(1, dt * 5)
+			-- Animal joué : sa Root suit la physique locale (pas d'à-coups de réplication), on peut suivre
+			-- vite ; sinon les pattes "marchaient" encore ~0,5 s après l'arrêt du joueur.
+			local a = math.min(1, dt * (if rec.owner then 18 else 5))
 			rec.speed += (speed - rec.speed) * a
 			rec.climb += (climb - rec.climb) * a
 		end
@@ -368,7 +382,10 @@ local function animate(rec: Record, root: BasePart, now: number)
 		else species == S_BIRD and speed > 8
 	rec.air += ((if airborne then 1 else 0) - rec.air) * alpha
 	local air = rec.air
-	rec.move += ((if airborne and species == S_BIRD then 0 else math.min(1, speed / rec.walkRef)) - rec.move) * alpha
+	local moveTarget = if airborne and species == S_BIRD then 0 else math.min(1, speed / rec.walkRef)
+	-- Arrêt du joueur : le cycle de marche retombe vite (départ toujours doux).
+	local moveAlpha = if owner and moveTarget < rec.move then math.min(1, dt * 14) else alpha
+	rec.move += (moveTarget - rec.move) * moveAlpha
 	local move = rec.move
 
 	rec.gait = (rec.gait + dt * math.min(rec.gaitBase + speed * rec.gaitGain, rec.gaitMax)) % TWO_PI
@@ -737,6 +754,12 @@ local function track(instance: Instance)
 		lastLook = nil,
 		turn = 0,
 		bodyOffset = CFrame.identity,
+		mount = nil,
+		mountRest = CFrame.identity,
+		mountWritten = nil,
+		slopePitch = 0,
+		slopeRoll = 0,
+		slopeAt = os.clock(),
 	}
 	records[instance] = rec
 	-- Les parts et leurs Welds arrivent par vagues à la réplication (et au streaming).
@@ -753,6 +776,45 @@ local function track(instance: Instance)
 			rec.nextSnap = now + 2 + math.random() * 2
 		end)
 	end
+end
+
+-- Animal joué : le modèle s'incline selon le sol sous le root du joueur (un rayon par frame), autour
+-- du point de contact, comme le corps des insectes (InsectAnimationController). Le root reste droit.
+local SLOPE_MAX_TILT = 0.9 -- rad (~52°, comme le corps des insectes : InsectAnimationController)
+local slopeParams = RaycastParams.new()
+slopeParams.FilterType = Enum.RaycastFilterType.Exclude
+slopeParams.IgnoreWater = true
+slopeParams.RespectCanCollide = true
+local function tiltMount(rec: Record, owner: Humanoid, now: number)
+	local mount = rec.mount
+	local playerRoot = mount and mount.Part0
+	if not mount or not playerRoot or not mount.Parent then
+		return
+	end
+	-- Le serveur a réécrit le C0 (ScaleTo, nouveau corps) : nouveau repos.
+	if rec.mountWritten == nil or mount.C0 ~= rec.mountWritten then
+		rec.mountRest = mount.C0
+	end
+	local dt = math.min(now - rec.slopeAt, 0.1)
+	rec.slopeAt = now
+	local c = owner.HipHeight + playerRoot.Size.Y * 0.5
+	local pitch, roll = 0, 0
+	if owner.FloorMaterial ~= Enum.Material.Air and not owner.PlatformStand then
+		slopeParams.FilterDescendantsInstances = { owner.Parent :: Instance }
+		-- + Size.Z : sur une pente la boîte repose sur son arête et flotte (~Z/2 * pente au-dessus du sol).
+		local hit = workspace:Raycast(playerRoot.Position, playerRoot.CFrame.UpVector * -(c + playerRoot.Size.Z), slopeParams)
+		if hit then
+			local n = playerRoot.CFrame:VectorToObjectSpace(hit.Normal)
+			pitch = math.clamp(math.atan2(n.Z, n.Y), -SLOPE_MAX_TILT, SLOPE_MAX_TILT)
+			roll = math.clamp(math.atan2(-n.X, n.Y), -SLOPE_MAX_TILT, SLOPE_MAX_TILT)
+		end
+	end
+	local alpha = math.min(1, dt * 10)
+	rec.slopePitch += (pitch - rec.slopePitch) * alpha
+	rec.slopeRoll += (roll - rec.slopeRoll) * alpha
+	local written = CFrame.new(0, -c, 0) * CFrame.Angles(rec.slopePitch, 0, rec.slopeRoll) * CFrame.new(0, c, 0) * rec.mountRest
+	mount.C0 = written
+	rec.mountWritten = mount.C0 -- relu : la comparaison exacte tient malgré l'arrondi du moteur
 end
 
 local function onHeartbeat()
@@ -807,6 +869,9 @@ local function onHeartbeat()
 
 		if rec.dirty then
 			rebuild(rec)
+		end
+		if owner and rec.mount then
+			tiltMount(rec, owner, now)
 		end
 		if rec.count > 0 then
 			animate(rec, root, now)
